@@ -5,6 +5,7 @@ from datetime import datetime
 from pathlib import Path
 
 from config import Settings
+from dashboard import generate_dashboard
 from db import IST, count_applied_today, count_invalid_emails, export_manual_queues, init_db, record_run, update_job
 from discover import is_non_application_url, is_senior_role
 from mailer import check_bounces, send_summary_email
@@ -253,6 +254,11 @@ class ManagerAgent:
                 logger.error("Manager failed on job %s: %s", job.id, exc)
 
         manual_queue_csv, manual_emails_csv = export_manual_queues(self.settings.db_path, self.settings.exports_dir)
+        dashboard_path = generate_dashboard(
+            db_path=self.settings.db_path,
+            output_path=self.settings.exports_dir / "dashboard.html",
+            proofs_dir=self.settings.proofs_dir,
+        )
         invalid_emails_total = count_invalid_emails(self.settings.db_path)
         record_run(
             self.settings.db_path,
@@ -289,8 +295,9 @@ class ManagerAgent:
                     self.settings,
                     subject=f"[Auto-Apply {run_date}] Applied: {applied_email + applied_form} | Found: {found} | Errors: {errors}",
                     body=report_path.read_text(encoding="utf-8"),
+                    dashboard_path=dashboard_path,
                 )
             except Exception as exc:
                 logger.warning("Failed to send summary email: %s", exc)
-        logger.info("Manager run complete. Report: %s", report_path)
+        logger.info("Manager run complete. Report: %s | Dashboard: %s", report_path, dashboard_path)
         return report_path

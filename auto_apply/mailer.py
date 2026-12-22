@@ -1,13 +1,19 @@
 from __future__ import annotations
 
 import email
+import html
 import imaplib
 import logging
 import random
 import re
 import smtplib
 import time
+from email import encoders
 from email.message import EmailMessage
+from email.mime.base import MIMEBase
+from email.mime.multipart import MIMEMultipart
+from email.mime.text import MIMEText
+from pathlib import Path
 
 from config import Settings
 from db import get_conn, is_blocked_email_domain, is_domain_in_cooldown, is_email_invalid, mark_email_invalid, update_job
@@ -19,6 +25,63 @@ BOUNCE_MARKER_RE = re.compile(
     re.IGNORECASE,
 )
 EMAIL_IN_TEXT_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+URL_RE = re.compile(r"(https?://[^\s<>,;)]+)")
+
+
+def _linkify_escaped(text: str) -> str:
+    """Escape HTML and convert bare http(s) URLs into clean clickable links."""
+    escaped = html.escape(text)
+    return URL_RE.sub(lambda m: f'<a href="{m.group(1)}">{m.group(1)}</a>', escaped)
+
+
+def format_email_body_html(body: str) -> str:
+    """Convert structured plain-text cold email body into minimal semantic HTML."""
+    normalized = (body or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not normalized:
+        return "<html><body></body></html>"
+
+    lines = normalized.split("\n")
+    parts: list[str] = []
+    para_lines: list[str] = []
+    bullet_lines: list[str] = []
+
+    def flush_para() -> None:
+        if para_lines:
+            joined = "<br>\n".join(_linkify_escaped(line) for line in para_lines)
+            parts.append(f"<p>{joined}</p>")
+            para_lines.clear()
+
+    def flush_bullets() -> None:
+        if bullet_lines:
+            items = "\n".join(f"  <li>{_linkify_escaped(item)}</li>" for item in bullet_lines)
+            parts.append(f"<ul>\n{items}\n</ul>")
+            bullet_lines.clear()
+
+    for raw in lines:
+        stripped = raw.strip()
+        if not stripped:
+            flush_para()
+            flush_bullets()
+            continue
+        if re.match(r"^[-*•]\s+", stripped):
+            flush_para()
+            bullet_lines.append(re.sub(r"^[-*•]\s+", "", stripped))
+        else:
+            flush_bullets()
+            para_lines.append(stripped)
+
+    flush_para()
+    flush_bullets()
+
+    content = "\n".join(parts)
+    return (
+        "<!DOCTYPE html>\n"
+        "<html>\n"
+        '<body style="font-family: Arial, sans-serif; font-size: 14px; line-height: 1.5; color: #222;">\n'
+        f"{content}\n"
+        "</body>\n"
+        "</html>"
+    )
 
 
 def send_cold_email(
@@ -43,26 +106,31 @@ def send_cold_email(
     if not pdf.exists() or pdf.stat().st_size == 0 or pdf.suffix.lower() != ".pdf":
         raise FileNotFoundError(f"Verified Resume PDF not found or invalid: {pdf}")
 
+    plain_body = (body or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+
     if dry_run:
-        logger.info("[DRY-RUN] Would send email to %s | Subject: %s", target_email, subject)
+        logger.info("[DRY-RUN] Would send MIME email to %s | Subject: %s", target_email, subject)
         return True
 
     if not settings.gmail_address or not settings.gmail_app_password:
         raise ValueError("GMAIL_ADDRESS and GMAIL_APP_PASSWORD must be set in .env")
 
-    msg = EmailMessage()
+    msg = MIMEMultipart("mixed")
     msg["From"] = f"{settings.applicant_name} <{settings.gmail_address}>"
     msg["To"] = target_email
     msg["Subject"] = subject
-    msg.set_content(body)
+
+    alt = MIMEMultipart("alternative")
+    alt.attach(MIMEText(plain_body, "plain", "utf-8"))
+    alt.attach(MIMEText(format_email_body_html(plain_body), "html", "utf-8"))
+    msg.attach(alt)
 
     pdf_bytes = settings.resume_pdf_path.read_bytes()
-    msg.add_attachment(
-        pdf_bytes,
-        maintype="application",
-        subtype="pdf",
-        filename=settings.resume_pdf_path.name,
-    )
+    pdf_part = MIMEBase("application", "pdf")
+    pdf_part.set_payload(pdf_bytes)
+    encoders.encode_base64(pdf_part)
+    pdf_part.add_header("Content-Disposition", "attachment", filename=settings.resume_pdf_path.name)
+    msg.attach(pdf_part)
 
     try:
         with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=30) as smtp:
@@ -82,8 +150,9 @@ def send_summary_email(
     *,
     subject: str,
     body: str,
+    dashboard_path: Path | None = None,
 ) -> bool:
-    """Send the daily run summary report to the user's own Gmail."""
+    """Send the daily run summary report to the user's own Gmail, attaching dashboard.html if available."""
     if not settings.gmail_address or not settings.gmail_app_password:
         logger.warning("Skipping summary email: Gmail credentials not set.")
         return False
@@ -94,6 +163,15 @@ def send_summary_email(
     msg["Subject"] = subject
     msg.set_content(body)
 
+    attach_path = dashboard_path or (settings.exports_dir / "dashboard.html")
+    if attach_path.exists() and attach_path.stat().st_size > 0:
+        msg.add_attachment(
+            attach_path.read_bytes(),
+            maintype="text",
+            subtype="html",
+            filename=attach_path.name,
+        )
+
     try:
         with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=30) as smtp:
             smtp.login(settings.gmail_address, settings.gmail_app_password)
@@ -101,7 +179,7 @@ def send_summary_email(
     except smtplib.SMTPException as exc:
         raise RuntimeError(f"ERR_SMTP: {exc}") from exc
 
-    logger.info("Sent daily summary email to %s.", settings.gmail_address)
+    logger.info("Sent daily summary email to %s (dashboard attached: %s).", settings.gmail_address, attach_path.exists())
     return True
 
 

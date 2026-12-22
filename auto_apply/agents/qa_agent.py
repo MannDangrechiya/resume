@@ -197,17 +197,19 @@ EMAIL BODY:
             self._check_placeholders([draft.application_message, draft.email_subject, draft.email_body])
         )
         subj = draft.email_subject.strip()
-        body = draft.email_body.strip()
+        body = draft.email_body.replace("\r\n", "\n").replace("\r", "\n").strip()
         if any(c.isalpha() for c in subj) and subj == subj.upper():
             errors.append("Email subject must not be ALL-CAPS.")
         if SPAM_TOKEN_RE.search(subj) or SPAM_TOKEN_RE.search(body):
             errors.append("Email subject/body contains spam-like tokens.")
 
-        # 5. Length & required email body content checks
+        # 5. Length & required email body content checks (multi-line bodies supported)
         if not subj or len(subj) >= 90:
             errors.append("Email subject must be non-empty and under 90 characters.")
         if not (20 <= len(draft.application_message.strip()) <= 900):
             errors.append("Form pitch must be concise and readable (20-900 chars).")
+        if len(body) < 80 or "\n" not in body:
+            errors.append("Email body must be formatted across multiple lines/paragraphs.")
 
         low_body = body.lower()
         if not any(k in low_body for k in ("flutter", "android", "mobile", "developer")):

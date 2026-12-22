@@ -24,7 +24,13 @@ class TailoredApplication(BaseModel):
         description="Short, natural 3-4 line application message highlighting immediate joining and real shipped apps.",
     )
     email_subject: str = Field(..., description="Crisp cold-email subject line.")
-    email_body: str = Field(..., description="Concise, human-sounding cold-email body.")
+    email_body: str = Field(
+        ...,
+        description=(
+            "Well-formatted multi-paragraph cold email body using blank lines between sections "
+            "and '- ' bullet points for the 3 highlights (never a single wall-of-text paragraph)."
+        ),
+    )
 
 
 def extract_resume_text(pdf_path: Path) -> str:
@@ -98,8 +104,19 @@ Return structured JSON matching the schema:
 - should_apply: true/false
 - skip_reason: short reason if false
 - application_message: 3-4 natural, human-sounding lines highlighting availability from 1 January 2027 and real shipped apps/projects (e.g., Pixovo at PrintDeed, Go Retail POS project, 6 pub.dev packages)
-- email_subject: crisp subject line
-- email_body: concise cold email body signed by {settings.applicant_name} ({settings.applicant_phone}, {settings.github_url})
+- email_subject: crisp subject line (under 90 chars, no ALL-CAPS, no spam tokens)
+- email_body: a clean, scannable multi-paragraph plain-text email using blank lines (\\n\\n) between every section — NEVER a single wall-of-text paragraph. Follow this exact structure:
+  1. Greeting: `Hi <Company/Hiring Team>,`
+  2. Short 1-2 line opening tailored to the company and role.
+  3. Exactly 3 concise bullet points (each starting with `- `) highlighting only verified resume facts relevant to the role:
+     - 1 year of Flutter/Dart production experience across internship work (Pixovo at PrintDeed, Masafi, Erina Paper / `go_retail_now` — use only what is in the resume)
+     - Technical strengths such as Shorebird OTA, Firebase, REST APIs, and clean state management/architecture
+     - 6 published pub.dev packages and shipped apps/open-source work
+  4. 1-2 line availability & CTA (available to join from 1 January 2027 / immediate discussion, open to Ahmedabad, Gandhinagar, GIFT City, or Remote roles).
+  5. Links on separate lines (GitHub: {settings.github_url}, Portfolio: {settings.portfolio_url}, LinkedIn: {settings.linkedin_url}) followed by a clean sign-off:
+     `Best regards,`
+     `{settings.applicant_name}`
+     `{settings.applicant_phone}`
 """.strip()
 
     text = call_gemini_with_retry(

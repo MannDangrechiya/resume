@@ -52,6 +52,7 @@ Your previous application draft failed QA verification with these errors:
 Fix ALL listed issues. Use ONLY facts from the resume below.
 Do NOT use placeholders like [Company], [Role], [Name], YOUR_, TBD, or Lorem.
 Keep email_subject under 90 characters and application_message concise (3-4 lines).
+Preserve the clean multi-paragraph email_body format (greeting, 1-2 line opening, 3 '- ' bullet points, availability/CTA, links, clean sign-off) with blank lines between sections.
 
 RESUME:
 {self.resume_text}
