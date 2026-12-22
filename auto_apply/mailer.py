@@ -50,3 +50,28 @@ def send_cold_email(
     logger.info("Sent email to %s. Sleeping %ds before next action.", to_email, delay)
     time.sleep(delay)
     return True
+
+
+def send_summary_email(
+    settings: Settings,
+    *,
+    subject: str,
+    body: str,
+) -> bool:
+    """Send the daily run summary report to the user's own Gmail."""
+    if not settings.gmail_address or not settings.gmail_app_password:
+        logger.warning("Skipping summary email: Gmail credentials not set.")
+        return False
+
+    msg = EmailMessage()
+    msg["From"] = f"Auto-Apply Bot <{settings.gmail_address}>"
+    msg["To"] = settings.gmail_address
+    msg["Subject"] = subject
+    msg.set_content(body)
+
+    with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=30) as smtp:
+        smtp.login(settings.gmail_address, settings.gmail_app_password)
+        smtp.send_message(msg)
+
+    logger.info("Sent daily summary email to %s.", settings.gmail_address)
+    return True

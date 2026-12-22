@@ -91,7 +91,7 @@ def get_settings() -> Settings:
             os.getenv("TARGET_LOCATIONS"),
             ["Ahmedabad", "Gandhinagar", "Remote India"],
         ),
-        max_daily_applications=int(os.getenv("MAX_DAILY_APPLICATIONS", "50")),
+        max_daily_applications=int(os.getenv("MAX_DAILY_APPLICATIONS", "100")),
         auto_send_emails=_parse_bool(os.getenv("AUTO_SEND_EMAILS"), True),
         auto_submit_forms=_parse_bool(os.getenv("AUTO_SUBMIT_FORMS"), True),
         applicant_name=os.getenv("APPLICANT_NAME", "Mann Dangrechiya").strip(),

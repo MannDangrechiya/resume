@@ -23,10 +23,10 @@ class ScoutAgent:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
 
-    def discover(self, max_new: int = 100) -> int:
+    def discover(self, max_new: int = 150) -> int:
         return run_discovery(self.settings, max_new=max_new)
 
-    def fetch_pending(self, limit: int = 50) -> list[JobCandidate]:
+    def fetch_pending(self, limit: int = 100) -> list[JobCandidate]:
         rows = get_jobs_by_status(self.settings.db_path, "DISCOVERED", limit=limit)
         return [
             JobCandidate(

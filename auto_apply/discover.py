@@ -144,7 +144,7 @@ def _scrape_public_boards(roles: Iterable[str], locations: Iterable[str]) -> lis
     return discovered
 
 
-def run_discovery(settings: Settings, max_new: int = 100) -> int:
+def run_discovery(settings: Settings, max_new: int = 150) -> int:
     applied_companies = _load_applied_companies(settings.tracker_xlsx_path)
     board_jobs = _scrape_public_boards(settings.target_roles, settings.target_locations)
     maps_companies = discover_google_maps_companies(max_companies=40)

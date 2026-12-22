@@ -6,6 +6,7 @@ from pathlib import Path
 
 from config import Settings
 from db import count_applied_today, init_db, record_run, update_job
+from mailer import send_summary_email
 from .executor_agent import ExecutorAgent
 from .qa_agent import QAAgent
 from .scout_agent import ScoutAgent
@@ -206,5 +207,14 @@ class ManagerAgent:
             errors=errors,
             rows=processed_rows,
         )
+        if not dry_run:
+            try:
+                send_summary_email(
+                    self.settings,
+                    subject=f"[Auto-Apply {run_date}] Applied: {applied_email + applied_form} | Found: {found} | Errors: {errors}",
+                    body=report_path.read_text(encoding="utf-8"),
+                )
+            except Exception as exc:
+                logger.warning("Failed to send summary email: %s", exc)
         logger.info("Manager run complete. Report: %s", report_path)
         return report_path
