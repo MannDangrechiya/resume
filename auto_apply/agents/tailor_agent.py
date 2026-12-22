@@ -6,7 +6,7 @@ from google import genai
 from google.genai import types
 
 from config import Settings
-from tailor import TailoredApplication, extract_resume_text, tailor_job
+from tailor import TailoredApplication, call_gemini_with_retry, extract_resume_text, tailor_job
 
 
 class TailorAgent:
@@ -65,7 +65,8 @@ PREVIOUS DRAFT:
 {draft.model_dump_json(indent=2)}
 """.strip()
 
-        response = client.models.generate_content(
+        text = call_gemini_with_retry(
+            client,
             model="gemini-3.5-flash-lite",
             contents=prompt,
             config=types.GenerateContentConfig(
@@ -74,4 +75,4 @@ PREVIOUS DRAFT:
                 temperature=0.2,
             ),
         )
-        return TailoredApplication(**json.loads(response.text))
+        return TailoredApplication(**json.loads(text))

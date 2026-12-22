@@ -12,7 +12,7 @@ from pydantic import BaseModel, Field
 
 from config import Settings
 from db import get_conn
-from tailor import TailoredApplication
+from tailor import TailoredApplication, call_gemini_with_retry
 
 PLACEHOLDER_PATTERNS = [
     re.compile(r"\[company\]", re.IGNORECASE),
@@ -120,7 +120,8 @@ EMAIL SUBJECT:
 EMAIL BODY:
 {draft.email_body}
 """.strip()
-        response = client.models.generate_content(
+        text = call_gemini_with_retry(
+            client,
             model="gemini-3.5-flash-lite",
             contents=prompt,
             config=types.GenerateContentConfig(
@@ -129,7 +130,7 @@ EMAIL BODY:
                 temperature=0.0,
             ),
         )
-        audit = FactualityAudit(**json.loads(response.text))
+        audit = FactualityAudit(**json.loads(text))
         return audit.issues if not audit.is_factual else []
 
     def review(

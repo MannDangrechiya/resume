@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from pathlib import Path
 
 from google import genai
@@ -32,6 +33,34 @@ def extract_resume_text(pdf_path: Path) -> str:
     reader = PdfReader(str(pdf_path))
     pages = [page.extract_text() or "" for page in reader.pages]
     return "\n".join(pages).strip()
+
+
+def call_gemini_with_retry(
+    client: genai.Client,
+    *,
+    model: str,
+    contents: str,
+    config: types.GenerateContentConfig,
+    max_retries: int = 3,
+) -> str:
+    delay = 2.0
+    for attempt in range(max_retries + 1):
+        try:
+            response = client.models.generate_content(
+                model=model,
+                contents=contents,
+                config=config,
+            )
+            return response.text
+        except Exception as exc:
+            msg = str(exc)
+            if attempt < max_retries and ("503" in msg or "429" in msg or "UNAVAILABLE" in msg):
+                logger.warning("Gemini transient error (%s). Retrying in %.1fs...", msg[:80], delay)
+                time.sleep(delay)
+                delay *= 2
+                continue
+            raise
+    raise RuntimeError("Unreachable")
 
 
 def tailor_job(
@@ -71,7 +100,8 @@ Return structured JSON matching the schema:
 - email_body: concise cold email body signed by {settings.applicant_name} ({settings.applicant_phone}, {settings.github_url})
 """.strip()
 
-    response = client.models.generate_content(
+    text = call_gemini_with_retry(
+        client,
         model="gemini-3.5-flash-lite",
         contents=prompt,
         config=types.GenerateContentConfig(
@@ -80,5 +110,5 @@ Return structured JSON matching the schema:
             temperature=0.3,
         ),
     )
-    data = json.loads(response.text)
+    data = json.loads(text)
     return TailoredApplication(**data)
