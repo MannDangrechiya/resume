@@ -13,7 +13,8 @@ logger = logging.getLogger(__name__)
 
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 IGNORED_EMAIL_DOMAINS = ("sentry.io", "wixpress.com", "example.com", "googleapis.com", "w3.org", "schema.org")
-PREFERRED_EMAIL_PREFIXES = ("hr@", "careers@", "career@", "jobs@", "talent@", "recruit", "hiring@", "hello@", "info@")
+BLOCKED_EMAIL_PREFIXES = ("info@", "admin@", "sales@", "noreply@", "no-reply@", "support@")
+PREFERRED_EMAIL_PREFIXES = ("hr@", "careers@", "career@", "jobs@", "talent@", "recruit", "hiring@", "hello@")
 
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -47,6 +48,8 @@ def _pick_best_email(emails: list[str]) -> str:
         low = e.strip().lower()
         if any(bad in low for bad in IGNORED_EMAIL_DOMAINS):
             continue
+        if low.startswith(BLOCKED_EMAIL_PREFIXES):
+            continue
         if low.endswith((".png", ".jpg", ".jpeg", ".svg", ".webp", ".gif")):
             continue
         if low not in cleaned:
@@ -59,7 +62,7 @@ def _pick_best_email(emails: list[str]) -> str:
     return cleaned[0] if cleaned else ""
 
 
-def _crawl_company_site(company: str, website: str) -> dict[str, str] | None:
+def _crawl_company_site(company: str, website: str, city: str = "") -> dict[str, str] | None:
     if not website.startswith("http"):
         return None
     headers = {"User-Agent": USER_AGENT}
@@ -81,7 +84,7 @@ def _crawl_company_site(company: str, website: str) -> dict[str, str] | None:
 
                     soup = BeautifulSoup(html, "html.parser")
                     for a in soup.select("a[href^='mailto:']"):
-                        mailto = a.get("href", "").replace("mailto:", "").split("?")[0].strip()
+                        mailto = urllib.parse.unquote(a.get("href", "").replace("mailto:", "").split("?")[0]).strip()
                         if mailto:
                             found_emails.append(mailto)
 
@@ -96,21 +99,26 @@ def _crawl_company_site(company: str, website: str) -> dict[str, str] | None:
                                 if full.startswith("http"):
                                     career_url = full
                                     break
-                except Exception:
+                except Exception as exc:
+                    logger.debug("Company crawl ERR_HTTP on %s: %s", page_url, exc)
                     continue
-    except Exception:
+    except Exception as exc:
+        logger.debug("Company crawl client error on %s: %s", website, exc)
         return None
 
     hr_email = _pick_best_email(found_emails)
     if not hr_email and career_url == base:
         return None
 
+    tier = 1 if any(k in city.lower() for k in ("ahmedabad", "gandhinagar", "gift")) else 2
     return {
         "url": career_url,
         "company": company,
         "role": "Flutter / Mobile App Developer",
         "source": "google_maps",
         "hr_email": hr_email,
+        "priority_tier": tier,
+        "role_family": "flutter",
     }
 
 
@@ -119,7 +127,7 @@ def discover_google_maps_companies(
     max_companies: int = 40,
 ) -> list[dict[str, str]]:
     target_cities = cities or MAPS_CITIES
-    raw_companies: dict[str, str] = {}  # website -> company_name
+    raw_companies: dict[str, tuple[str, str]] = {}  # website -> (company_name, city)
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
@@ -145,7 +153,7 @@ def discover_google_maps_companies(
                         name = (name or "").replace("Visit ", "").replace("Website", "").strip()
                         if not name or len(name) < 2:
                             name = urllib.parse.urlparse(href).netloc.replace("www.", "").split(".")[0].title()
-                        raw_companies.setdefault(href, name[:100])
+                        raw_companies.setdefault(href, (name[:100], city))
                 except Exception as exc:
                     logger.warning("Google Maps search failed for %s in %s: %s", q, city, exc)
 
@@ -153,7 +161,10 @@ def discover_google_maps_companies(
 
     results: list[dict[str, str]] = []
     with ThreadPoolExecutor(max_workers=8) as pool:
-        futures = [pool.submit(_crawl_company_site, name, url) for url, name in list(raw_companies.items())[:max_companies]]
+        futures = [
+            pool.submit(_crawl_company_site, name, url, city)
+            for url, (name, city) in list(raw_companies.items())[:max_companies]
+        ]
         for fut in as_completed(futures):
             item = fut.result()
             if item:

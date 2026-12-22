@@ -11,7 +11,8 @@ from google.genai import types
 from pydantic import BaseModel, Field
 
 from config import Settings
-from db import get_conn
+from db import get_conn, is_domain_in_cooldown, is_email_invalid
+from discover import is_non_application_url
 from tailor import TailoredApplication, call_gemini_with_retry
 
 PLACEHOLDER_PATTERNS = [
@@ -24,7 +25,20 @@ PLACEHOLDER_PATTERNS = [
 ]
 
 EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
-BLOCKED_EMAIL_PREFIXES = ("noreply@", "no-reply@", "support@", "admin@")
+MANUAL_REVIEW_EMAIL_PREFIXES = ("info@", "admin@", "sales@", "support@", "hello@")
+HARD_BLOCKED_EMAIL_PREFIXES = ("noreply@", "no-reply@")
+BLOCKED_EMAIL_PREFIXES = HARD_BLOCKED_EMAIL_PREFIXES + MANUAL_REVIEW_EMAIL_PREFIXES
+SPAM_TOKEN_RE = re.compile(r"\b(FREE|URGENT|ACT NOW|GUARANTEED|CLICK HERE|100%|WINNER)\b|!!!|\$\$\$")
+
+
+def is_generic_hr_email(hr_email: str) -> bool:
+    email = (hr_email or "").strip().lower()
+    return bool(email) and email.startswith(BLOCKED_EMAIL_PREFIXES)
+
+
+def is_manual_review_email(hr_email: str) -> bool:
+    email = (hr_email or "").strip().lower()
+    return bool(email) and email.startswith(MANUAL_REVIEW_EMAIL_PREFIXES)
 
 
 class FactualityAudit(BaseModel):
@@ -37,9 +51,10 @@ class QAResult:
     approved: bool
     errors: list[str]
     severity: str  # "NONE", "MEDIUM", "HIGH"
+    manual_review: bool = False
 
     def to_dict(self) -> dict:
-        return {"approved": self.approved, "errors": self.errors, "severity": self.severity}
+        return {"approved": self.approved, "errors": self.errors, "severity": self.severity, "manual_review": self.manual_review}
 
 
 class QAAgent:
@@ -90,15 +105,20 @@ class QAAgent:
                 errors.append(f"Placeholder detected matching pattern: {pat.pattern}")
         return errors
 
-    def _check_hr_email(self, hr_email: str) -> list[str]:
+    def _check_hr_email(self, hr_email: str, url: str = "") -> tuple[list[str], bool]:
         if not hr_email:
-            return []
+            return [], False
         email = hr_email.strip().lower()
         if not EMAIL_RE.match(email):
-            return [f"Malformed HR email: {hr_email}"]
-        if email.startswith(BLOCKED_EMAIL_PREFIXES):
-            return [f"Blocked generic/no-reply HR email: {hr_email}"]
-        return []
+            return [f"Malformed HR email: {hr_email}"], False
+        has_direct_form = url.strip().startswith(("http://", "https://")) and is_non_application_url(url) is None
+        if email.startswith(HARD_BLOCKED_EMAIL_PREFIXES):
+            if not has_direct_form:
+                return [f"Blocked no-reply HR email: {hr_email}"], False
+        if is_manual_review_email(email):
+            if not has_direct_form:
+                return [f"Generic role mailbox routed to MANUAL_REVIEW: {hr_email}"], True
+        return [], False
 
     def _gemini_factuality_audit(self, resume_text: str, draft: TailoredApplication) -> list[str]:
         if not self.settings.gemini_api_key:
@@ -144,28 +164,56 @@ EMAIL BODY:
         run_llm_audit: bool = True,
     ) -> QAResult:
         errors: list[str] = []
+        route_manual_review = False
 
-        # 1. Resume PDF exists and non-empty
-        if not self.settings.resume_pdf_path.exists() or self.settings.resume_pdf_path.stat().st_size == 0:
-            errors.append(f"Resume PDF missing or empty: {self.settings.resume_pdf_path}")
+        # 1. Verified PDF attachment check
+        pdf = self.settings.resume_pdf_path
+        if not pdf.exists() or pdf.stat().st_size == 0 or pdf.suffix.lower() != ".pdf":
+            errors.append(f"Resume PDF missing, empty, or invalid extension: {pdf}")
 
-        # 2. Duplicate check
+        # 2. Duplicate, invalid/bounced & 30-day per-domain/company cooldown check
         if self._is_duplicate_applied(url, company):
             errors.append(f"Duplicate application: {company or url} already marked applied.")
+        if hr_email and is_email_invalid(self.settings.db_path, hr_email):
+            errors.append(f"Invalid/bounced HR email routed to MANUAL_REVIEW: {hr_email}")
+            route_manual_review = True
+        if hr_email and is_domain_in_cooldown(self.settings.db_path, hr_email=hr_email, company=company, days=30):
+            errors.append(f"30-day domain/company send cooldown active for {hr_email or company}")
+            route_manual_review = True
 
-        # 3. HR email validation
-        errors.extend(self._check_hr_email(hr_email))
+        # 3. HR email & URL validation
+        email_errs, email_manual = self._check_hr_email(hr_email, url=url)
+        errors.extend(email_errs)
+        if email_manual:
+            route_manual_review = True
+        url_block = is_non_application_url(url)
+        if url_block and (not hr_email or is_generic_hr_email(hr_email)):
+            errors.append(url_block)
 
-        # 4. Placeholder check
+        # 4. Placeholder & spam-token check
         errors.extend(
             self._check_placeholders([draft.application_message, draft.email_subject, draft.email_body])
         )
+        subj = draft.email_subject.strip()
+        body = draft.email_body.strip()
+        if any(c.isalpha() for c in subj) and subj == subj.upper():
+            errors.append("Email subject must not be ALL-CAPS.")
+        if SPAM_TOKEN_RE.search(subj) or SPAM_TOKEN_RE.search(body):
+            errors.append("Email subject/body contains spam-like tokens.")
 
-        # 5. Length checks
-        if not draft.email_subject.strip() or len(draft.email_subject.strip()) >= 90:
+        # 5. Length & required email body content checks
+        if not subj or len(subj) >= 90:
             errors.append("Email subject must be non-empty and under 90 characters.")
         if not (20 <= len(draft.application_message.strip()) <= 900):
             errors.append("Form pitch must be concise and readable (20-900 chars).")
+
+        low_body = body.lower()
+        if not any(k in low_body for k in ("flutter", "android", "mobile", "developer")):
+            errors.append("Email body must mention the target role (Flutter/Android/Mobile).")
+        if not ("flutter" in low_body and any(k in low_body for k in ("1 ", "1+", "1-year", "1 year", "2027", "immediate"))):
+            errors.append("Email body must include 1-year Flutter / immediate-joiner (or Jan 2027) summary.")
+        if not any(k in low_body for k in ("github.com", "linkedin.com", "http://", "https://")):
+            errors.append("Email body must include portfolio/GitHub/LinkedIn link.")
 
         # 6. Gemini factuality audit (only if deterministic checks passed or if requested)
         if run_llm_audit and not errors:
@@ -175,6 +223,14 @@ EMAIL BODY:
                 errors.append(f"Gemini factuality audit failed: {exc}")
 
         if not errors:
-            return QAResult(approved=True, errors=[], severity="NONE")
-        severity = "HIGH" if any("Duplicate" in e or "Resume PDF" in e or "email" in e.lower() for e in errors) else "MEDIUM"
-        return QAResult(approved=False, errors=errors, severity=severity)
+            return QAResult(approved=True, errors=[], severity="NONE", manual_review=False)
+        severity = (
+            "HIGH"
+            if any(
+                k in e
+                for e in errors
+                for k in ("Duplicate", "Resume PDF", "email", "Blocked ", "MANUAL_REVIEW", "cooldown")
+            )
+            else "MEDIUM"
+        )
+        return QAResult(approved=False, errors=errors, severity=severity, manual_review=route_manual_review)

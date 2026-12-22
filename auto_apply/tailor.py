@@ -80,7 +80,8 @@ def tailor_job(
 You are helping {settings.applicant_name} apply for a job.
 Use ONLY the facts from the resume below. NEVER invent experience, companies, metrics, or skills.
 Target experience level: 0-2 years (auto-skip senior 4+ year roles by setting should_apply=false).
-Notice period: {settings.notice_period}.
+Availability / Notice period: State "Available to join from 1 January 2027" (do NOT say "join immediately" without mentioning 1 January 2027, to match the resume).
+Projects vs Internships: Clearly distinguish internship work (Pixovo at PrintDeed; TechyPanther) from personal/open-source projects (Go Retail POS, My Revolt, CineVault OS, pub.dev packages).
 Location & availability: Based in Ahmedabad, open to relocating anywhere in India, and available for remote work or freelance projects worldwide.
 
 RESUME:
@@ -96,7 +97,7 @@ Return structured JSON matching the schema:
 - match_score: 1-10
 - should_apply: true/false
 - skip_reason: short reason if false
-- application_message: 3-4 natural, human-sounding lines highlighting immediate joining and real shipped apps (e.g., Pixovo, Go Retail POS, pub.dev packages)
+- application_message: 3-4 natural, human-sounding lines highlighting availability from 1 January 2027 and real shipped apps/projects (e.g., Pixovo at PrintDeed, Go Retail POS project, 6 pub.dev packages)
 - email_subject: crisp subject line
 - email_body: concise cold email body signed by {settings.applicant_name} ({settings.applicant_phone}, {settings.github_url})
 """.strip()

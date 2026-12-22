@@ -43,6 +43,7 @@ class Settings:
     db_path: Path
     proofs_dir: Path
     reports_dir: Path
+    exports_dir: Path
     target_roles: list[str]
     target_locations: list[str]
     max_daily_applications: int
@@ -78,6 +79,7 @@ def get_settings() -> Settings:
         db_path=BASE_DIR / "state.db",
         proofs_dir=BASE_DIR / "proofs",
         reports_dir=BASE_DIR / "reports",
+        exports_dir=BASE_DIR / "exports",
         target_roles=_parse_csv(
             os.getenv("TARGET_ROLES"),
             [
@@ -85,6 +87,9 @@ def get_settings() -> Settings:
                 "Junior Flutter Developer",
                 "Android Developer",
                 "Mobile App Developer",
+                "Cross-Platform Mobile Developer",
+                "Dart Developer",
+                "Mobile UI Firebase Developer",
             ],
         ),
         target_locations=_parse_csv(

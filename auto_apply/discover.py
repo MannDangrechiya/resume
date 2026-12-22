@@ -23,6 +23,98 @@ USER_AGENT = (
     "Chrome/131.0.0.0 Safari/537.36"
 )
 
+BLOCKED_ENTERPRISE_DOMAINS = {
+    "hcltech.com",
+    "wipro.com",
+    "tcs.com",
+    "infosys.com",
+    "accenture.com",
+    "cognizant.com",
+}
+JOB_BOARD_DOMAINS = (
+    "simplyhired.co.in",
+    "simplyhired.com",
+    "indeed.com",
+    "naukri.com",
+    "linkedin.com",
+    "glassdoor.com",
+    "glassdoor.co.in",
+    "foundit.in",
+    "shine.com",
+)
+
+
+BLOCKED_EMAIL_PREFIXES = ("info@", "admin@", "sales@", "noreply@", "no-reply@", "support@")
+SENIOR_ROLE_RE = re.compile(
+    r"\b(senior|sr\.?|lead|architect|principal|staff|manager|head|4\+|5\+|6\+|7\+|8\+)\b",
+    re.IGNORECASE,
+)
+MOBILE_ROLE_KEYWORDS = (
+    "flutter",
+    "android",
+    "mobile",
+    "dart",
+    "cross-platform",
+    "cross platform",
+    "firebase",
+    "react native",
+)
+
+
+def is_senior_role(role: str) -> bool:
+    return bool(SENIOR_ROLE_RE.search(role or ""))
+
+
+def classify_role_family(role: str) -> str:
+    low = (role or "").lower()
+    if "flutter" in low or "dart" in low:
+        return "flutter"
+    return "mobile_adjacent"
+
+
+def classify_priority_tier(url: str, company: str = "", location_hint: str = "") -> int:
+    text = f"{url} {company} {location_hint}".lower()
+    if any(k in text for k in ("ahmedabad", "gandhinagar", "gift city", "giftcity")):
+        return 1
+    host = urllib.parse.urlparse((url or "").strip()).netloc.lower().removeprefix("www.")
+    if any(host == d or host.endswith(f".{d}") for d in BLOCKED_ENTERPRISE_DOMAINS) or any(
+        g in text for g in ("tcs", "infosys", "wipro", "hcltech", "accenture", "cognizant", "capgemini", "tech mahindra")
+    ):
+        return 3
+    return 2
+
+
+def is_non_application_url(url: str) -> str | None:
+    """Return a block reason if url is a search/listing page or bare enterprise homepage."""
+    raw = (url or "").strip()
+    if not raw or not raw.startswith(("http://", "https://")):
+        return None
+    parsed = urllib.parse.urlparse(raw)
+    host = (parsed.netloc or "").lower().split(":")[0].removeprefix("www.")
+    path = (parsed.path or "").lower().rstrip("/")
+    query = (parsed.query or "").lower()
+
+    if any(host == d or host.endswith(f".{d}") for d in BLOCKED_ENTERPRISE_DOMAINS):
+        if path in ("", "/index.html", "/en", "/in-en", "/en-us", "/us-en", "/global/en") or not any(
+            k in path for k in ("career", "job", "apply", "opening", "position")
+        ):
+            return f"Blocked bare enterprise homepage: {raw}"
+
+    if "simplyhired." in host and "/job/" not in path:
+        return f"Blocked SimplyHired search/listing URL: {raw}"
+
+    if "indeed." in host and not any(x in raw.lower() for x in ("/viewjob", "/rc/clk", "jk=")):
+        return f"Blocked Indeed search/listing URL: {raw}"
+
+    if "naukri.com" in host and "/job-listings-" not in path:
+        return f"Blocked Naukri search/listing URL: {raw}"
+
+    if any(host == d or host.endswith(f".{d}") for d in JOB_BOARD_DOMAINS):
+        if path in ("", "/jobs", "/search", "/job-search") or "q=" in query:
+            return f"Blocked job-board search/listing URL: {raw}"
+
+    return None
+
 
 def _load_applied_companies(tracker_path: Path) -> set[str]:
     applied: set[str] = set()
@@ -62,8 +154,12 @@ def _extract_excel_leads(settings: Settings, applied_companies: set[str]) -> lis
 
         urls = [c for c in cells if c.startswith("http://") or c.startswith("https://")]
         emails = EMAIL_RE.findall(row_text)
-        hr_email = emails[0] if emails else ""
-        url = urls[0] if urls else (f"mailto:{hr_email}" if hr_email else "")
+        valid_emails = [e for e in emails if not e.strip().lower().startswith(BLOCKED_EMAIL_PREFIXES)]
+        hr_email = valid_emails[0] if valid_emails else ""
+        web_url = urls[0] if urls else ""
+        if web_url and is_non_application_url(web_url):
+            web_url = ""
+        url = web_url if web_url else (f"mailto:{hr_email}" if hr_email else "")
 
         if url:
             leads.append(
@@ -73,6 +169,8 @@ def _extract_excel_leads(settings: Settings, applied_companies: set[str]) -> lis
                     "role": "Flutter / Mobile App Developer",
                     "source": "companies_xlsx",
                     "hr_email": hr_email,
+                    "priority_tier": classify_priority_tier(url, company, row_text),
+                    "role_family": "flutter",
                 }
             )
     wb.close()
@@ -81,7 +179,7 @@ def _extract_excel_leads(settings: Settings, applied_companies: set[str]) -> lis
 
 def _scrape_public_boards(roles: Iterable[str], locations: Iterable[str]) -> list[dict[str, str]]:
     discovered: list[dict[str, str]] = []
-    queries = [(r, loc) for r in list(roles)[:4] for loc in list(locations)[:6]]
+    queries = [(r, loc) for r in list(roles)[:7] for loc in list(locations)[:6]]
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
@@ -116,7 +214,9 @@ def _scrape_public_boards(roles: Iterable[str], locations: Iterable[str]) -> lis
                         if not href or not title or len(title) < 4:
                             continue
                         lower_t = title.lower()
-                        if not any(k in lower_t for k in ("flutter", "android", "mobile", "dart")):
+                        if not any(k in lower_t for k in MOBILE_ROLE_KEYWORDS):
+                            continue
+                        if is_senior_role(title):
                             continue
                         full_url = urllib.parse.urljoin(url, href)
                         if not full_url.startswith("http"):
@@ -135,6 +235,8 @@ def _scrape_public_boards(roles: Iterable[str], locations: Iterable[str]) -> lis
                                 "role": title[:120],
                                 "source": source,
                                 "hr_email": "",
+                                "priority_tier": classify_priority_tier(full_url, "", f"{loc} {title}"),
+                                "role_family": classify_role_family(title),
                             }
                         )
                 except Exception as exc:
@@ -163,6 +265,8 @@ def run_discovery(settings: Settings, max_new: int = 150) -> int:
     for item in candidates:
         if inserted >= max_new:
             break
+        if is_non_application_url(item["url"]):
+            continue
         if insert_job_if_new(
             settings.db_path,
             url=item["url"],
@@ -170,6 +274,8 @@ def run_discovery(settings: Settings, max_new: int = 150) -> int:
             role=item.get("role", ""),
             source=item.get("source", ""),
             hr_email=item.get("hr_email", ""),
+            priority_tier=int(item.get("priority_tier") or classify_priority_tier(item["url"], item.get("company", ""), item.get("role", ""))),
+            role_family=str(item.get("role_family") or classify_role_family(item.get("role", ""))),
         ):
             inserted += 1
 

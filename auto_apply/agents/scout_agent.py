@@ -15,6 +15,8 @@ class JobCandidate:
     role: str
     source: str
     hr_email: str
+    priority_tier: int = 2
+    role_family: str = "flutter"
 
 
 class ScoutAgent:
@@ -36,6 +38,8 @@ class ScoutAgent:
                 role=r["role"],
                 source=r["source"],
                 hr_email=r["hr_email"],
+                priority_tier=int(r.get("priority_tier", 2)),
+                role_family=str(r.get("role_family", "flutter")),
             )
             for r in rows
         ]
