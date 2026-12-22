@@ -9,7 +9,7 @@ if (-not (Test-Path $PythonExe)) {
     Write-Error "Virtual environment python not found at $PythonExe. Create .venv first."
 }
 
-$Action = New-ScheduledTaskAction -Execute $PythonExe -Argument "`"$RunScript`"" -WorkingDirectory $ScriptDir
+$Action = New-ScheduledTaskAction -Execute $PythonExe -Argument "run_daily.py" -WorkingDirectory $ScriptDir
 $TriggerMorning = New-ScheduledTaskTrigger -Daily -At 10:00AM
 $TriggerAfternoon = New-ScheduledTaskTrigger -Daily -At 4:00PM
 $Settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable

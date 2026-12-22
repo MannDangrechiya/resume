@@ -10,7 +10,7 @@ import time
 from email.message import EmailMessage
 
 from config import Settings
-from db import get_conn, is_domain_in_cooldown, is_email_invalid, mark_email_invalid, update_job
+from db import get_conn, is_blocked_email_domain, is_domain_in_cooldown, is_email_invalid, mark_email_invalid, update_job
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +32,8 @@ def send_cold_email(
     target_email = (to_email or "").strip()
     if not target_email or "@" not in target_email:
         raise ValueError(f"Invalid recipient email: {to_email}")
+    if is_blocked_email_domain(target_email):
+        raise RuntimeError(f"BLOCKED_PLACEHOLDER_DOMAIN: Refusing to email placeholder domain {target_email}")
     if is_email_invalid(settings.db_path, target_email):
         raise RuntimeError(f"ERR_INVALID_EMAIL: Recipient {target_email} is marked invalid/bounced")
     if is_domain_in_cooldown(settings.db_path, hr_email=target_email, days=30):

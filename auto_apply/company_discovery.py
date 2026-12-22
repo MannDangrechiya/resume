@@ -9,10 +9,11 @@ import httpx
 from bs4 import BeautifulSoup
 from playwright.sync_api import sync_playwright
 
+from db import IGNORED_EMAIL_DOMAINS, is_blocked_email_domain
+
 logger = logging.getLogger(__name__)
 
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
-IGNORED_EMAIL_DOMAINS = ("sentry.io", "wixpress.com", "example.com", "googleapis.com", "w3.org", "schema.org")
 BLOCKED_EMAIL_PREFIXES = ("info@", "admin@", "sales@", "noreply@", "no-reply@", "support@")
 PREFERRED_EMAIL_PREFIXES = ("hr@", "careers@", "career@", "jobs@", "talent@", "recruit", "hiring@", "hello@")
 
@@ -46,7 +47,7 @@ def _pick_best_email(emails: list[str]) -> str:
     cleaned: list[str] = []
     for e in emails:
         low = e.strip().lower()
-        if any(bad in low for bad in IGNORED_EMAIL_DOMAINS):
+        if is_blocked_email_domain(low):
             continue
         if low.startswith(BLOCKED_EMAIL_PREFIXES):
             continue

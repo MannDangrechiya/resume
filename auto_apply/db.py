@@ -25,6 +25,28 @@ VALID_STATUSES = {
     "ERROR",
 }
 
+IGNORED_EMAIL_DOMAINS = (
+    "company.com",
+    "example.com",
+    "example.org",
+    "domain.com",
+    "test.com",
+    "sentry.io",
+    "wixpress.com",
+    "googleapis.com",
+    "w3.org",
+    "schema.org",
+)
+
+
+def is_blocked_email_domain(email: str) -> bool:
+    """Return True if the email address belongs to a placeholder/ignored domain (or subdomain)."""
+    low = (email or "").strip().lower()
+    if "@" not in low:
+        return False
+    domain = low.rsplit("@", 1)[-1].strip()
+    return any(domain == bad or domain.endswith(f".{bad}") for bad in IGNORED_EMAIL_DOMAINS)
+
 
 def _ist_now() -> str:
     return datetime.now(IST).strftime("%Y-%m-%dT%H:%M:%S%z")

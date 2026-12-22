@@ -1,2 +1,3 @@
 job_id,company,role,hr_email,source_url,confidence,reason,subject,updated_at
+2178,Square Infosoft's website,Flutter / Mobile App Developer,hello@squareinfosoft.com,https://www.squareinfosoft.com/career/,LOW_GENERIC,ERR_CAPTCHA: CAPTCHA detected,,2026-12-22T14:57:31+0530
 1426,Accrete Infosolution Technologies Private Limited's website,Flutter / Mobile App Developer,sales@accreteinfo.com,https://www.accreteinfo.com/career,LOW_GENERIC,QA passed,,2026-12-22T08:30:42Z

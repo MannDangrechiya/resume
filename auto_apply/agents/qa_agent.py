@@ -11,7 +11,7 @@ from google.genai import types
 from pydantic import BaseModel, Field
 
 from config import Settings
-from db import get_conn, is_domain_in_cooldown, is_email_invalid
+from db import get_conn, is_blocked_email_domain, is_domain_in_cooldown, is_email_invalid
 from discover import is_non_application_url
 from tailor import TailoredApplication, call_gemini_with_retry
 
@@ -111,6 +111,8 @@ class QAAgent:
         email = hr_email.strip().lower()
         if not EMAIL_RE.match(email):
             return [f"Malformed HR email: {hr_email}"], False
+        if is_blocked_email_domain(email):
+            return [f"Blocked placeholder/example HR email domain: {hr_email}"], False
         has_direct_form = url.strip().startswith(("http://", "https://")) and is_non_application_url(url) is None
         if email.startswith(HARD_BLOCKED_EMAIL_PREFIXES):
             if not has_direct_form:
