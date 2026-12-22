@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 
 from config import Settings
-from db import get_conn, is_domain_in_cooldown, update_job
+from db import get_conn, is_domain_in_cooldown, is_low_value_listing, update_job
 from form_applier import apply_via_form
 from mailer import send_cold_email
 from tailor import TailoredApplication
@@ -33,6 +33,9 @@ class ExecutorAgent:
     ) -> str:
         if not self._is_qa_approved(job_id):
             raise PermissionError(f"Refusing execution: job {job_id} is not QA_APPROVED.")
+        if is_low_value_listing(url, hr_email):
+            update_job(self.settings.db_path, job_id, status="SKIPPED", error="Low-value search/homepage URL skipped")
+            return "SKIPPED"
 
         if hr_email and self.settings.auto_send_emails:
             send_cold_email(

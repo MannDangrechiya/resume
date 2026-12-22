@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from config import Settings
-from db import get_jobs_by_status
+from db import get_pending_jobs
 from discover import run_discovery
 
 
@@ -29,7 +29,7 @@ class ScoutAgent:
         return run_discovery(self.settings, max_new=max_new)
 
     def fetch_pending(self, limit: int = 100) -> list[JobCandidate]:
-        rows = get_jobs_by_status(self.settings.db_path, "DISCOVERED", limit=limit)
+        rows = get_pending_jobs(self.settings.db_path, limit=limit)
         return [
             JobCandidate(
                 id=r["id"],

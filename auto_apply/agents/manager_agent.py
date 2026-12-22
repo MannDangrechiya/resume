@@ -6,7 +6,7 @@ from pathlib import Path
 
 from config import Settings
 from dashboard import generate_dashboard
-from db import IST, count_applied_today, count_invalid_emails, export_manual_queues, init_db, record_run, update_job
+from db import IST, count_applied_today, count_invalid_emails, export_manual_queues, init_db, is_low_value_listing, record_run, update_job
 from discover import is_non_application_url, is_senior_role
 from mailer import check_bounces, send_summary_email
 from .executor_agent import ExecutorAgent
@@ -108,6 +108,14 @@ class ManagerAgent:
 
         for job in pending:
             try:
+                if is_low_value_listing(job.url, job.hr_email, job.source):
+                    reason = "Low-value search listing or bare enterprise homepage without HR email"
+                    update_job(self.settings.db_path, job.id, status="SKIPPED", error=reason)
+                    processed_rows.append(
+                        {"id": job.id, "tier": job.priority_tier, "family": job.role_family, "company": job.company, "role": job.role, "url": job.url, "hr_email": job.hr_email, "score": "-", "status": "SKIPPED", "qa_notes": reason}
+                    )
+                    continue
+
                 if is_senior_role(job.role):
                     reason = "Senior/Lead/Architect/4+ yr role excluded"
                     update_job(self.settings.db_path, job.id, status="SKIPPED", error=reason)

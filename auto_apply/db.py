@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import csv
+import re
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator
+from urllib.parse import urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 try:
@@ -37,6 +39,94 @@ IGNORED_EMAIL_DOMAINS = (
     "w3.org",
     "schema.org",
 )
+
+
+TIER_1_RE = re.compile(
+    r"\b(ahmedabad|amdavad|gandhinagar|gift\s*city|sg\s*highway|navrangpura|prahlad\s*nagar)\b",
+    re.IGNORECASE,
+)
+TIER_2_GUJARAT_RE = re.compile(r"\b(surat|vadodara|baroda|rajkot|gujarat|remote|wfh|work\s+from\s+home)\b", re.IGNORECASE)
+OTHER_INDIA_RE = re.compile(
+    r"\b(bengaluru|bangalore|blr|mumbai|navi\s*mumbai|thane|pune|hyderabad|chennai|noida|gurgaon|gurugram|delhi|ncr|indore|jaipur|kolkata|kochi|chandigarh|mohali|coimbatore|nagpur|lucknow)\b",
+    re.IGNORECASE,
+)
+
+
+def is_low_value_listing(url: str, hr_email: str = "", source: str = "") -> bool:
+    """Return True for search-results listing pages or bare enterprise homepages without an HR email."""
+    u = (url or "").strip()
+    low = u.lower()
+    if "simplyhired." in low and "/search" in low:
+        return True
+    if hr_email and hr_email.strip():
+        return False
+    if source == "companies_xlsx" and u.startswith(("http://", "https://")):
+        try:
+            path = (urlparse(u).path or "").strip("/")
+        except ValueError:
+            path = ""
+        if not path:
+            return True
+    return False
+
+
+def infer_priority_tier(
+    *,
+    company: str = "",
+    role: str = "",
+    url: str = "",
+    source: str = "",
+    hr_email: str = "",
+    qa_notes: str = "",
+    error: str = "",
+) -> int:
+    """Classify job row into priority tier: 1 (Ahm/Gnr/GIFT), 2 (Remote/Gujarat), 3 (Other India/Enterprise)."""
+    low_url = (url or "").lower()
+    if "simplyhired." in low_url and "/search" in low_url:
+        haystack = company or ""
+    else:
+        netloc = urlparse(url).netloc if "://" in (url or "") else ""
+        haystack = " ".join(x for x in (company, role, hr_email, netloc, qa_notes, error) if x)
+
+    if TIER_1_RE.search(haystack):
+        return 1
+    if TIER_2_GUJARAT_RE.search(haystack):
+        return 2
+    if OTHER_INDIA_RE.search(haystack) or source == "companies_xlsx":
+        return 3
+    return 2
+
+
+def backfill_priority_tiers(db_path: Path) -> dict[int, int]:
+    """Idempotently backfill priority_tier on DISCOVERED and QA_APPROVED rows in state.db."""
+    counts: dict[int, int] = {1: 0, 2: 0, 3: 0}
+    if not db_path.exists():
+        return counts
+    with get_conn(db_path) as conn:
+        rows = conn.execute(
+            """
+            SELECT id, company, role, url, source, hr_email, qa_notes, error, priority_tier
+            FROM jobs
+            WHERE status IN ('DISCOVERED', 'QA_APPROVED')
+            """
+        ).fetchall()
+        updates: list[tuple[int, int]] = []
+        for r in rows:
+            tier = infer_priority_tier(
+                company=str(r["company"] or ""),
+                role=str(r["role"] or ""),
+                url=str(r["url"] or ""),
+                source=str(r["source"] or ""),
+                hr_email=str(r["hr_email"] or ""),
+                qa_notes=str(r["qa_notes"] or ""),
+                error=str(r["error"] or ""),
+            )
+            counts[tier] = counts.get(tier, 0) + 1
+            if int(r["priority_tier"] or 0) != tier:
+                updates.append((tier, int(r["id"])))
+        if updates:
+            conn.executemany("UPDATE jobs SET priority_tier = ? WHERE id = ?", updates)
+    return counts
 
 
 def is_blocked_email_domain(email: str) -> bool:
@@ -132,6 +222,7 @@ def init_db(db_path: Path) -> None:
             conn.execute("ALTER TABLE runs ADD COLUMN qa_rejected INTEGER NOT NULL DEFAULT 0")
         if "manual_review" not in run_cols:
             conn.execute("ALTER TABLE runs ADD COLUMN manual_review INTEGER NOT NULL DEFAULT 0")
+    backfill_priority_tiers(db_path)
 
 
 def insert_job_if_new(
@@ -175,12 +266,37 @@ def get_jobs_by_status(db_path: Path, status: str, limit: int = 50) -> list[dict
             """
             SELECT * FROM jobs
             WHERE status = ?
-            ORDER BY priority_tier ASC, (hr_email != '') DESC, id DESC
+            ORDER BY priority_tier ASC, COALESCE(match_score, 0) DESC, id ASC
             LIMIT ?
             """,
             (status, limit),
         ).fetchall()
         return [dict(r) for r in rows]
+
+
+def get_pending_jobs(db_path: Path, limit: int = 50) -> list[dict[str, Any]]:
+    """Fetch DISCOVERED jobs ordered strictly by priority_tier ASC, match_score DESC, id ASC.
+
+    Skips simplyhired.co.in/search?... listing URLs and bare enterprise homepages without HR emails
+    so they do not consume batch --limit slots.
+    """
+    with get_conn(db_path) as conn:
+        rows = conn.execute(
+            """
+            SELECT * FROM jobs
+            WHERE status = 'DISCOVERED'
+            ORDER BY priority_tier ASC, COALESCE(match_score, 0) DESC, id ASC
+            """
+        ).fetchall()
+    selected: list[dict[str, Any]] = []
+    for r in rows:
+        item = dict(r)
+        if is_low_value_listing(item.get("url", ""), item.get("hr_email", ""), item.get("source", "")):
+            continue
+        selected.append(item)
+        if len(selected) >= limit:
+            break
+    return selected
 
 
 def update_job(
