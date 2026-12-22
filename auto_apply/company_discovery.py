@@ -14,6 +14,7 @@ from db import IGNORED_EMAIL_DOMAINS, is_blocked_email_domain
 logger = logging.getLogger(__name__)
 
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+FLUTTER_RE = re.compile(r"\b(flutter|dart)\b", re.IGNORECASE)
 BLOCKED_EMAIL_PREFIXES = ("info@", "admin@", "sales@", "noreply@", "no-reply@", "support@")
 PREFERRED_EMAIL_PREFIXES = ("hr@", "careers@", "career@", "jobs@", "talent@", "recruit", "hiring@", "hello@")
 
@@ -63,7 +64,12 @@ def _pick_best_email(emails: list[str]) -> str:
     return cleaned[0] if cleaned else ""
 
 
-def _crawl_company_site(company: str, website: str, city: str = "") -> dict[str, str] | None:
+def _crawl_company_site(
+    company: str,
+    website: str,
+    city: str = "",
+    require_flutter: bool = True,
+) -> dict[str, str] | None:
     if not website.startswith("http"):
         return None
     headers = {"User-Agent": USER_AGENT}
@@ -72,6 +78,7 @@ def _crawl_company_site(company: str, website: str, city: str = "") -> dict[str,
 
     found_emails: list[str] = []
     career_url = base
+    has_flutter_mention = False
 
     try:
         with httpx.Client(headers=headers, timeout=8.0, follow_redirects=True) as client:
@@ -84,13 +91,10 @@ def _crawl_company_site(company: str, website: str, city: str = "") -> dict[str,
                     found_emails.extend(EMAIL_RE.findall(html))
 
                     soup = BeautifulSoup(html, "html.parser")
-                    for a in soup.select("a[href^='mailto:']"):
-                        mailto = urllib.parse.unquote(a.get("href", "").replace("mailto:", "").split("?")[0]).strip()
-                        if mailto:
-                            found_emails.append(mailto)
-
                     if any(k in page_url for k in ("/careers", "/jobs")):
                         career_url = str(resp.url)
+                        if FLUTTER_RE.search(soup.get_text(" ", strip=True)):
+                            has_flutter_mention = True
                     else:
                         for a in soup.select("a[href]"):
                             href = a.get("href", "")
@@ -100,11 +104,20 @@ def _crawl_company_site(company: str, website: str, city: str = "") -> dict[str,
                                 if full.startswith("http"):
                                     career_url = full
                                     break
+
+                    for a in soup.select("a[href^='mailto:']"):
+                        mailto = urllib.parse.unquote(a.get("href", "").replace("mailto:", "").split("?")[0]).strip()
+                        if mailto:
+                            found_emails.append(mailto)
                 except Exception as exc:
                     logger.debug("Company crawl ERR_HTTP on %s: %s", page_url, exc)
                     continue
     except Exception as exc:
         logger.debug("Company crawl client error on %s: %s", website, exc)
+        return None
+
+    if require_flutter and not has_flutter_mention:
+        logger.debug("Skipping %s (%s): no Flutter/Dart mention on careers/jobs page", company, career_url)
         return None
 
     hr_email = _pick_best_email(found_emails)
@@ -126,6 +139,7 @@ def _crawl_company_site(company: str, website: str, city: str = "") -> dict[str,
 def discover_google_maps_companies(
     cities: list[str] | None = None,
     max_companies: int = 40,
+    require_flutter: bool = True,
 ) -> list[dict[str, str]]:
     target_cities = cities or MAPS_CITIES
     raw_companies: dict[str, tuple[str, str]] = {}  # website -> (company_name, city)
@@ -163,7 +177,7 @@ def discover_google_maps_companies(
     results: list[dict[str, str]] = []
     with ThreadPoolExecutor(max_workers=8) as pool:
         futures = [
-            pool.submit(_crawl_company_site, name, url, city)
+            pool.submit(_crawl_company_site, name, url, city, require_flutter)
             for url, (name, city) in list(raw_companies.items())[:max_companies]
         ]
         for fut in as_completed(futures):

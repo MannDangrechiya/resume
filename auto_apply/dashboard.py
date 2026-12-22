@@ -1245,6 +1245,7 @@ def _render_html(payload: dict[str, Any]) -> str:
               <th data-sort="hr_email">HR Email / URL</th>
               <th data-sort="reason">Reason / Error</th>
               <th>Proof</th>
+              <th>Action</th>
             </tr>
           </thead>
           <tbody id="jobs-tbody"></tbody>
@@ -1772,7 +1773,7 @@ def _render_html(payload: dict[str, Any]) -> str:
 
         const tbody = document.getElementById("jobs-tbody");
         if (!slice.length) {{
-          tbody.innerHTML = '<tr><td colspan="12" style="text-align:center; padding:22px; color:var(--muted);">No matching jobs found.</td></tr>';
+          tbody.innerHTML = '<tr><td colspan="13" style="text-align:center; padding:22px; color:var(--muted);">No matching jobs found.</td></tr>';
           return;
         }}
         const todayIso = new Date().toISOString().slice(0, 10);
@@ -1790,6 +1791,9 @@ def _render_html(payload: dict[str, Any]) -> str:
           }}
           const proofHtml = j.proof
             ? `<button type="button" class="btn" data-proof="${{esc(j.proof)}}" data-title="${{esc((j.company || 'Job #' + j.id) + ' — Proof')}}" style="padding:3px 8px; font-size:11px;">View</button>`
+            : "—";
+          const actionHtml = (j.origin === "state_db" && j.status !== "SKIPPED")
+            ? `<button type="button" class="btn" data-skip-id="${{j.id}}" title="Mark SKIPPED (no Flutter opening) in DB & dashboard" style="padding:3px 8px; font-size:11px; color:#ef4444; border-color:rgba(239,68,68,0.4);">No Flutter</button>`
             : "—";
           const fu = j.follow_up_due || "";
           const fuDue = fu && /^\\d{{4}}-\\d{{2}}-\\d{{2}}$/.test(fu) && fu <= todayIso;
@@ -1819,12 +1823,46 @@ def _render_html(payload: dict[str, Any]) -> str:
               <td>${{contact.join("<br/>") || "—"}}</td>
               <td class="muted">${{esc(j.reason || "—")}}</td>
               <td>${{proofHtml}}</td>
+              <td>${{actionHtml}}</td>
             </tr>
           `;
         }}).join("");
 
         tbody.querySelectorAll("button[data-proof]").forEach(btn => {{
           btn.addEventListener("click", () => openProofModal(btn.dataset.proof, btn.dataset.title));
+        }});
+
+        tbody.querySelectorAll("button[data-skip-id]").forEach(btn => {{
+          btn.addEventListener("click", async () => {{
+            const jobId = Number(btn.dataset.skipId);
+            if (!window.location.protocol.startsWith("http")) {{
+              alert("To save changes to state.db and auto-update dashboard.html, run:\\npython auto_apply/serve_dashboard.py\\nand open http://127.0.0.1:8765/");
+              return;
+            }}
+            btn.disabled = true;
+            btn.textContent = "Saving…";
+            try {{
+              const resp = await fetch("/api/skip", {{
+                method: "POST",
+                headers: {{ "Content-Type": "application/json" }},
+                body: JSON.stringify({{ id: jobId, reason: "No Flutter opening (removed via dashboard)" }}),
+              }});
+              const data = await resp.json();
+              if (!resp.ok || !data.ok) throw new Error(data.error || "Request failed");
+              const rec = JOBS.find(x => Number(x.id) === jobId && x.origin === "state_db");
+              if (rec) {{
+                rec.status = "SKIPPED";
+                rec.reason = data.reason;
+              }}
+              renderKPIs();
+              if (typeof renderStatusDist === "function") renderStatusDist();
+              render();
+            }} catch (err) {{
+              btn.disabled = false;
+              btn.textContent = "No Flutter";
+              alert("Failed to update state.db: " + err.message);
+            }}
+          }});
         }});
       }}
 
