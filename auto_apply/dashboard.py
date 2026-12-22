@@ -402,6 +402,13 @@ def _read_legacy_xlsx(path: Path) -> list[dict[str, Any]]:
                 raw_status = str(get(r, "status") or "").strip()
                 platform = str(get(r, "platform", "where to apply") or sheet_name).strip()
                 date_val = get(r, "last update", "date applied", "updated_at")
+                raw_follow_up = get(r, "follow-up due", "follow up due", "follow_up_due")
+                if isinstance(raw_follow_up, datetime):
+                    follow_up_due = raw_follow_up.strftime("%Y-%m-%d")
+                else:
+                    fu_str = str(raw_follow_up or "").strip()
+                    fu_match = re.match(r"(\d{4}-\d{2}-\d{2})", fu_str)
+                    follow_up_due = fu_match.group(1) if fu_match else fu_str
                 notes = str(get(r, "notes", "next action") or "").strip()
                 if url_candidate and url_candidate not in notes:
                     notes = f"{url_candidate} | {notes}".strip(" |")
@@ -420,6 +427,7 @@ def _read_legacy_xlsx(path: Path) -> list[dict[str, Any]]:
                         "location": location,
                         "work_mode": work_mode,
                         "platform": platform,
+                        "follow_up_due": follow_up_due,
                         "url": url,
                         "hr_email": hr_email,
                         "status": _normalize_legacy_status(raw_status),
@@ -581,6 +589,61 @@ def _discover_legacy_rows(resume_root: Path) -> list[dict[str, Any]]:
     return collected
 
 
+def _load_tracker_extra_sheets(resume_root: Path | None) -> dict[str, Any]:
+    """Read-only extraction of Platforms, Daily routine, and Search log sheets from Job_Application_Tracker_Final.xlsx."""
+    empty: dict[str, Any] = {"platforms": [], "daily_routine": [], "search_log": [], "search_log_name": "Search log"}
+    if resume_root is None or not resume_root.exists():
+        return empty
+
+    xlsx_path = resume_root / "resume" / "Job_Application_Tracker_Final.xlsx"
+    if not xlsx_path.exists():
+        xlsx_path = resume_root / "Job_Application_Tracker_Final.xlsx"
+    if not xlsx_path.exists():
+        return empty
+
+    try:
+        wb = openpyxl.load_workbook(xlsx_path, read_only=True, data_only=True)
+    except Exception:
+        return empty
+
+    def _clean_rows(ws: Any) -> list[list[str]]:
+        out: list[list[str]] = []
+        for r in ws.iter_rows(values_only=True):
+            vals = [str(c).strip() if c is not None else "" for c in r]
+            if any(vals):
+                out.append(vals)
+        return out
+
+    try:
+        platforms: list[list[str]] = []
+        if "Platforms" in wb.sheetnames:
+            platforms = _clean_rows(wb["Platforms"])
+
+        daily_routine: list[str] = []
+        if "Daily routine" in wb.sheetnames:
+            for vals in _clean_rows(wb["Daily routine"]):
+                line = " ".join(v for v in vals if v).strip()
+                if line:
+                    daily_routine.append(line)
+
+        search_log: list[list[str]] = []
+        search_log_name = "Search log"
+        for name in wb.sheetnames:
+            if name.lower().startswith("search log"):
+                search_log_name = name
+                search_log = _clean_rows(wb[name])
+                break
+
+        return {
+            "platforms": platforms,
+            "daily_routine": daily_routine,
+            "search_log": search_log,
+            "search_log_name": search_log_name,
+        }
+    finally:
+        wb.close()
+
+
 def _load_db_data(db_path: Path, proofs_dir: Path, resume_root: Path | None = None) -> dict[str, Any]:
     jobs_out: list[dict[str, Any]] = []
     runs_out: list[dict[str, Any]] = []
@@ -659,6 +722,8 @@ def _load_db_data(db_path: Path, proofs_dir: Path, resume_root: Path | None = No
                             "company": company,
                             "role": role,
                             "source": source,
+                            "platform": source or "state_db",
+                            "follow_up_due": "",
                             "city": city,
                             "priority_tier": tier_val,
                             "tier": tier_val,
@@ -726,6 +791,8 @@ def _load_db_data(db_path: Path, proofs_dir: Path, resume_root: Path | None = No
                     "company": company,
                     "role": role,
                     "source": str(lr.get("source") or "legacy"),
+                    "platform": str(lr.get("platform") or lr.get("source") or "legacy").strip(),
+                    "follow_up_due": str(lr.get("follow_up_due") or "").strip(),
                     "city": city,
                     "priority_tier": tier_val,
                     "tier": tier_val,
@@ -746,12 +813,15 @@ def _load_db_data(db_path: Path, proofs_dir: Path, resume_root: Path | None = No
     # Default sort: priority_tier ASC, date_ist DESC
     jobs_out.sort(key=lambda j: (j["priority_tier"], -(int(j["date_key"].replace("-", "")) if re.fullmatch(r"\d{4}-\d{2}-\d{2}", j["date_key"]) else 0), -j["id"]))
 
+    tracker_sheets = _load_tracker_extra_sheets(resume_root)
+
     return {
         "generated_at_ist": datetime.now(IST).strftime("%Y-%m-%d %H:%M IST"),
         "legacy_merged": legacy_merged,
         "jobs": jobs_out,
         "runs": runs_out,
         "invalid_emails": invalid_out,
+        "tracker_sheets": tracker_sheets,
         "city_coords": {k: [v[0], v[1]] for k, v in CITY_COORDS.items()},
         "city_svg_coords": {k: [v[0], v[1]] for k, v in CITY_SVG_COORDS.items()},
     }
@@ -1023,6 +1093,12 @@ def _render_html(payload: dict[str, Any]) -> str:
           </select>
         </label>
         <label class="field">
+          Platform
+          <select id="f-platform">
+            <option value="">All Platforms</option>
+          </select>
+        </label>
+        <label class="field">
           Status
           <select id="f-status">
             <option value="">All Statuses</option>
@@ -1159,9 +1235,11 @@ def _render_html(payload: dict[str, Any]) -> str:
             <tr>
               <th data-sort="priority_tier">Tier</th>
               <th data-sort="date_ist">Date (IST)</th>
+              <th data-sort="follow_up_due">Follow-up Due</th>
               <th data-sort="company">Company / Origin</th>
               <th data-sort="role">Role</th>
               <th data-sort="city">City</th>
+              <th data-sort="platform">Platform</th>
               <th data-sort="status">Status</th>
               <th data-sort="method">Method</th>
               <th data-sort="hr_email">HR Email / URL</th>
@@ -1180,6 +1258,31 @@ def _render_html(payload: dict[str, Any]) -> str:
         </div>
       </div>
     </section>
+
+    <details class="panel">
+      <summary id="platforms-summary">Platforms Overview (Excel Tracker)</summary>
+      <div class="table-wrap">
+        <table id="platforms-table">
+          <thead id="platforms-thead"></thead>
+          <tbody id="platforms-tbody"></tbody>
+        </table>
+      </div>
+    </details>
+
+    <details class="panel">
+      <summary id="routine-summary">Daily &amp; Weekly Routine (Excel Tracker)</summary>
+      <ul id="routine-list" style="margin:10px 0 4px; padding-left:20px; line-height:1.7;"></ul>
+    </details>
+
+    <details class="panel">
+      <summary id="searchlog-summary">Search Log (Excel Tracker)</summary>
+      <div class="table-wrap">
+        <table id="searchlog-table">
+          <thead id="searchlog-thead"></thead>
+          <tbody id="searchlog-tbody"></tbody>
+        </table>
+      </div>
+    </details>
 
     <details class="panel">
       <summary id="runs-summary">Recent Pipeline Runs</summary>
@@ -1234,12 +1337,14 @@ def _render_html(payload: dict[str, Any]) -> str:
       const JOBS = DATA.jobs || [];
       const RUNS = DATA.runs || [];
       const INVALID = DATA.invalid_emails || [];
+      const TRACKER_SHEETS = DATA.tracker_sheets || {{ platforms: [], daily_routine: [], search_log: [], search_log_name: "Search log" }};
       const COORDS = DATA.city_coords || {{}};
       const SVG_COORDS = DATA.city_svg_coords || {{}};
 
       const state = {{
         search: "",
         origin: "",
+        platform: "",
         status: "",
         tier: "",
         city: "",
@@ -1286,6 +1391,7 @@ def _render_html(payload: dict[str, Any]) -> str:
           {{ label: "Total Tracked", value: JOBS.length, cls: "kpi-accent" }},
           {{ label: "Applied Email", value: countBy(JOBS, j => j.status === "APPLIED_EMAIL"), cls: "kpi-green" }},
           {{ label: "Applied Form", value: countBy(JOBS, j => j.status === "APPLIED_FORM"), cls: "kpi-green" }},
+          {{ label: "Applied Legacy (Excel)", value: countBy(JOBS, j => j.status === "APPLIED_LEGACY"), cls: "kpi-green" }},
           {{ label: "Manual Review", value: countBy(JOBS, j => j.status === "MANUAL_REVIEW"), cls: "kpi-amber" }},
           {{ label: "Needs CAPTCHA", value: countBy(JOBS, j => j.status === "NEEDS_CAPTCHA"), cls: "kpi-amber" }},
           {{ label: "Bounced / Invalid", value: countBy(JOBS, j => j.is_bounced), cls: "kpi-red" }},
@@ -1343,6 +1449,15 @@ def _render_html(payload: dict[str, Any]) -> str:
           opt.value = o;
           opt.textContent = `${{o}} (${{countBy(JOBS, j => j.origin === o)}})`;
           originSel.appendChild(opt);
+        }});
+
+        const platforms = [...new Set(JOBS.map(j => j.platform).filter(Boolean))].sort();
+        const platSel = document.getElementById("f-platform");
+        platforms.forEach(p => {{
+          const opt = document.createElement("option");
+          opt.value = p;
+          opt.textContent = `${{p}} (${{countBy(JOBS, j => j.platform === p)}})`;
+          platSel.appendChild(opt);
         }});
 
         const statuses = [...new Set(JOBS.map(j => j.status))].sort();
@@ -1594,6 +1709,7 @@ def _render_html(payload: dict[str, Any]) -> str:
         const q = state.search.trim().toLowerCase();
         const out = JOBS.filter(j => {{
           if (state.origin && j.origin !== state.origin) return false;
+          if (state.platform && j.platform !== state.platform) return false;
           if (state.status && j.status !== state.status) return false;
           if (state.tier && String(j.priority_tier) !== state.tier) return false;
           if (state.city && j.city !== state.city) return false;
@@ -1601,7 +1717,7 @@ def _render_html(payload: dict[str, Any]) -> str:
           if (state.dateTo && j.date_key && j.date_key > state.dateTo) return false;
           if (state.hideBad && (j.is_bounced || j.status === "SKIPPED")) return false;
           if (q) {{
-            const hay = `${{j.company}} ${{j.role}} ${{j.hr_email}} ${{j.url}} ${{j.city}} ${{j.reason}} ${{j.origin}}`.toLowerCase();
+            const hay = `${{j.company}} ${{j.role}} ${{j.hr_email}} ${{j.url}} ${{j.city}} ${{j.platform}} ${{j.follow_up_due}} ${{j.reason}} ${{j.origin}}`.toLowerCase();
             if (!hay.includes(q)) return false;
           }}
           return true;
@@ -1656,9 +1772,10 @@ def _render_html(payload: dict[str, Any]) -> str:
 
         const tbody = document.getElementById("jobs-tbody");
         if (!slice.length) {{
-          tbody.innerHTML = '<tr><td colspan="10" style="text-align:center; padding:22px; color:var(--muted);">No matching jobs found.</td></tr>';
+          tbody.innerHTML = '<tr><td colspan="12" style="text-align:center; padding:22px; color:var(--muted);">No matching jobs found.</td></tr>';
           return;
         }}
+        const todayIso = new Date().toISOString().slice(0, 10);
         tbody.innerHTML = slice.map(j => {{
           const contact = [];
           if (j.hr_email) {{
@@ -1674,10 +1791,16 @@ def _render_html(payload: dict[str, Any]) -> str:
           const proofHtml = j.proof
             ? `<button type="button" class="btn" data-proof="${{esc(j.proof)}}" data-title="${{esc((j.company || 'Job #' + j.id) + ' — Proof')}}" style="padding:3px 8px; font-size:11px;">View</button>`
             : "—";
+          const fu = j.follow_up_due || "";
+          const fuDue = fu && /^\\d{{4}}-\\d{{2}}-\\d{{2}}$/.test(fu) && fu <= todayIso;
+          const fuHtml = fu
+            ? `<span style="${{fuDue ? 'color:#ef4444; font-weight:600;' : ''}}">${{esc(fu)}}</span>`
+            : "—";
           return `
             <tr>
               <td style="white-space:nowrap;"><strong>T${{j.priority_tier}}</strong></td>
               <td style="white-space:nowrap;">${{esc(j.date_ist)}}</td>
+              <td style="white-space:nowrap;">${{fuHtml}}</td>
               <td>
                 <strong>${{esc(j.company || "—")}}</strong>
                 <div>
@@ -1687,6 +1810,7 @@ def _render_html(payload: dict[str, Any]) -> str:
               </td>
               <td>${{esc(j.role || "—")}}</td>
               <td style="white-space:nowrap;">${{esc(j.city)}}</td>
+              <td style="white-space:nowrap;">${{esc(j.platform || "—")}}</td>
               <td>
                 <span class="badge st-${{esc(j.status)}}">${{esc(j.status)}}</span>
                 ${{j.is_bounced ? '<div><span class="tag tag-bounced">BOUNCED</span></div>' : ""}}
@@ -1705,6 +1829,44 @@ def _render_html(payload: dict[str, Any]) -> str:
       }}
 
       function renderStaticTables() {{
+        const pRows = TRACKER_SHEETS.platforms || [];
+        document.getElementById("platforms-summary").textContent = `Platforms Overview (${{Math.max(0, pRows.length - 1)}} platforms from Excel)`;
+        if (pRows.length > 0) {{
+          document.getElementById("platforms-thead").innerHTML = "<tr>" + pRows[0].map(h => `<th>${{esc(h)}}</th>`).join("") + "</tr>";
+          document.getElementById("platforms-tbody").innerHTML = pRows.slice(1).map(r => "<tr>" + r.map(c => `<td>${{esc(c || "—")}}</td>`).join("") + "</tr>").join("");
+        }} else {{
+          document.getElementById("platforms-thead").innerHTML = "";
+          document.getElementById("platforms-tbody").innerHTML = '<tr><td class="muted">No Platforms sheet found.</td></tr>';
+        }}
+
+        const rLines = TRACKER_SHEETS.daily_routine || [];
+        document.getElementById("routine-summary").textContent = `Daily & Weekly Routine (${{rLines.length}} items from Excel)`;
+        document.getElementById("routine-list").innerHTML = rLines.map(line => {{
+          const isHead = /^(Daily|Weekly)\b/i.test(line);
+          return isHead
+            ? `<li style="list-style:none; margin-left:-16px; margin-top:8px; font-weight:700; color:var(--accent);">${{esc(line)}}</li>`
+            : `<li>${{esc(line)}}</li>`;
+        }}).join("") || '<li class="muted">No Daily routine sheet found.</li>';
+
+        const sRows = TRACKER_SHEETS.search_log || [];
+        const sName = TRACKER_SHEETS.search_log_name || "Search log";
+        document.getElementById("searchlog-summary").textContent = `${{sName}} (${{sRows.length}} rows from Excel)`;
+        if (sRows.length > 0) {{
+          const maxCols = Math.max(...sRows.map(r => r.length));
+          document.getElementById("searchlog-thead").innerHTML = "";
+          document.getElementById("searchlog-tbody").innerHTML = sRows.map(r => {{
+            const nonEmpty = r.filter(Boolean).length;
+            if (nonEmpty === 1 && r[0]) {{
+              return `<tr><td colspan="${{maxCols}}" style="font-weight:700; background:var(--surface-alt); color:var(--accent);">${{esc(r[0])}}</td></tr>`;
+            }}
+            const cells = Array.from({{ length: maxCols }}, (_, i) => `<td>${{esc(r[i] || "")}}</td>`).join("");
+            return `<tr>${{cells}}</tr>`;
+          }}).join("");
+        }} else {{
+          document.getElementById("searchlog-thead").innerHTML = "";
+          document.getElementById("searchlog-tbody").innerHTML = '<tr><td class="muted">No Search log sheet found.</td></tr>';
+        }}
+
         document.getElementById("runs-summary").textContent = `Recent Pipeline Runs (${{RUNS.length}})`;
         document.getElementById("runs-tbody").innerHTML = RUNS.map(r => `
           <tr>
@@ -1736,7 +1898,7 @@ def _render_html(payload: dict[str, Any]) -> str:
 
       function exportCsv() {{
         const filtered = getFiltered();
-        const headers = ["id", "origin", "priority_tier", "date_ist", "company", "role", "city", "status", "method", "hr_email", "email_flag", "url", "reason", "is_bounced", "proof"];
+        const headers = ["id", "origin", "priority_tier", "date_ist", "follow_up_due", "company", "role", "city", "platform", "status", "method", "hr_email", "email_flag", "url", "reason", "is_bounced", "proof"];
         const csvCell = (v) => `"${{String(v ?? "").replace(/"/g, '""')}}"`;
         const rows = [headers.join(",")].concat(filtered.map(j => headers.map(h => csvCell(j[h])).join(",")));
         const blob = new Blob([rows.join("\\n")], {{ type: "text/csv;charset=utf-8;" }});
@@ -1750,6 +1912,7 @@ def _render_html(payload: dict[str, Any]) -> str:
       // Wire controls
       document.getElementById("f-search").addEventListener("input", (e) => {{ state.search = e.target.value; state.page = 1; render(); }});
       document.getElementById("f-origin").addEventListener("change", (e) => {{ state.origin = e.target.value; state.page = 1; render(); }});
+      document.getElementById("f-platform").addEventListener("change", (e) => {{ state.platform = e.target.value; state.page = 1; render(); }});
       document.getElementById("f-status").addEventListener("change", (e) => {{ state.status = e.target.value; state.page = 1; render(); }});
       document.getElementById("f-tier").addEventListener("change", (e) => {{ state.tier = e.target.value; state.page = 1; render(); }});
       document.getElementById("f-city").addEventListener("change", (e) => {{ state.city = e.target.value; state.page = 1; render(); }});
@@ -1766,11 +1929,12 @@ def _render_html(payload: dict[str, Any]) -> str:
         syncMapModeUI();
       }});
       document.getElementById("btn-reset").addEventListener("click", () => {{
-        state.search = ""; state.origin = ""; state.status = ""; state.tier = ""; state.city = "";
+        state.search = ""; state.origin = ""; state.platform = ""; state.status = ""; state.tier = ""; state.city = "";
         state.dateFrom = ""; state.dateTo = ""; state.hideBad = false; state.page = 1;
         state.sortKey = "priority_tier"; state.sortDir = "asc";
         document.getElementById("f-search").value = "";
         document.getElementById("f-origin").value = "";
+        document.getElementById("f-platform").value = "";
         document.getElementById("f-status").value = "";
         document.getElementById("f-tier").value = "";
         document.getElementById("f-city").value = "";
