@@ -81,6 +81,7 @@ You are helping {settings.applicant_name} apply for a job.
 Use ONLY the facts from the resume below. NEVER invent experience, companies, metrics, or skills.
 Target experience level: 0-2 years (auto-skip senior 4+ year roles by setting should_apply=false).
 Notice period: {settings.notice_period}.
+Location & availability: Based in Ahmedabad, open to relocating anywhere in India, and available for remote work or freelance projects worldwide.
 
 RESUME:
 {resume_text}

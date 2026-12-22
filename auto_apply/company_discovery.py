@@ -1,0 +1,163 @@
+from __future__ import annotations
+
+import logging
+import re
+import urllib.parse
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+import httpx
+from bs4 import BeautifulSoup
+from playwright.sync_api import sync_playwright
+
+logger = logging.getLogger(__name__)
+
+EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+IGNORED_EMAIL_DOMAINS = ("sentry.io", "wixpress.com", "example.com", "googleapis.com", "w3.org", "schema.org")
+PREFERRED_EMAIL_PREFIXES = ("hr@", "careers@", "career@", "jobs@", "talent@", "recruit", "hiring@", "hello@", "info@")
+
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/131.0.0.0 Safari/537.36"
+)
+
+MAPS_QUERIES = [
+    "Flutter app development company",
+    "Mobile app development company",
+]
+
+MAPS_CITIES = [
+    "Ahmedabad",
+    "Gandhinagar",
+    "Bengaluru",
+    "Pune",
+    "Hyderabad",
+    "Mumbai",
+    "Chennai",
+    "Gurgaon",
+    "Noida",
+    "Surat",
+    "Indore",
+]
+
+
+def _pick_best_email(emails: list[str]) -> str:
+    cleaned: list[str] = []
+    for e in emails:
+        low = e.strip().lower()
+        if any(bad in low for bad in IGNORED_EMAIL_DOMAINS):
+            continue
+        if low.endswith((".png", ".jpg", ".jpeg", ".svg", ".webp", ".gif")):
+            continue
+        if low not in cleaned:
+            cleaned.append(low)
+
+    for prefix in PREFERRED_EMAIL_PREFIXES:
+        for e in cleaned:
+            if e.startswith(prefix):
+                return e
+    return cleaned[0] if cleaned else ""
+
+
+def _crawl_company_site(company: str, website: str) -> dict[str, str] | None:
+    if not website.startswith("http"):
+        return None
+    headers = {"User-Agent": USER_AGENT}
+    base = website.rstrip("/")
+    candidate_pages = [base, f"{base}/careers", f"{base}/jobs", f"{base}/contact", f"{base}/contact-us"]
+
+    found_emails: list[str] = []
+    career_url = base
+
+    try:
+        with httpx.Client(headers=headers, timeout=8.0, follow_redirects=True) as client:
+            for page_url in candidate_pages:
+                try:
+                    resp = client.get(page_url)
+                    if resp.status_code >= 400 or "text/html" not in resp.headers.get("content-type", ""):
+                        continue
+                    html = resp.text
+                    found_emails.extend(EMAIL_RE.findall(html))
+
+                    soup = BeautifulSoup(html, "html.parser")
+                    for a in soup.select("a[href^='mailto:']"):
+                        mailto = a.get("href", "").replace("mailto:", "").split("?")[0].strip()
+                        if mailto:
+                            found_emails.append(mailto)
+
+                    if any(k in page_url for k in ("/careers", "/jobs")):
+                        career_url = str(resp.url)
+                    else:
+                        for a in soup.select("a[href]"):
+                            href = a.get("href", "")
+                            text = a.get_text(" ", strip=True).lower()
+                            if any(k in href.lower() or k in text for k in ("career", "jobs", "hiring", "join us")):
+                                full = urllib.parse.urljoin(str(resp.url), href)
+                                if full.startswith("http"):
+                                    career_url = full
+                                    break
+                except Exception:
+                    continue
+    except Exception:
+        return None
+
+    hr_email = _pick_best_email(found_emails)
+    if not hr_email and career_url == base:
+        return None
+
+    return {
+        "url": career_url,
+        "company": company,
+        "role": "Flutter / Mobile App Developer",
+        "source": "google_maps",
+        "hr_email": hr_email,
+    }
+
+
+def discover_google_maps_companies(
+    cities: list[str] | None = None,
+    max_companies: int = 40,
+) -> list[dict[str, str]]:
+    target_cities = cities or MAPS_CITIES
+    raw_companies: dict[str, str] = {}  # website -> company_name
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        context = browser.new_context(user_agent=USER_AGENT, viewport={"width": 1366, "height": 768})
+        page = context.new_page()
+
+        for city in target_cities:
+            if len(raw_companies) >= max_companies:
+                break
+            for q in MAPS_QUERIES:
+                if len(raw_companies) >= max_companies:
+                    break
+                search_url = f"https://www.google.com/maps/search/{urllib.parse.quote_plus(f'{q} in {city}')}"
+                try:
+                    page.goto(search_url, wait_until="domcontentloaded", timeout=20000)
+                    page.wait_for_timeout(2000)
+                    soup = BeautifulSoup(page.content(), "html.parser")
+                    for a in soup.select("a[href^='http']"):
+                        href = a.get("href", "").strip()
+                        if not href or "google.com" in href or "gstatic.com" in href or "w3.org" in href:
+                            continue
+                        name = a.get("aria-label") or a.get_text(" ", strip=True)
+                        name = (name or "").replace("Visit ", "").replace("Website", "").strip()
+                        if not name or len(name) < 2:
+                            name = urllib.parse.urlparse(href).netloc.replace("www.", "").split(".")[0].title()
+                        raw_companies.setdefault(href, name[:100])
+                except Exception as exc:
+                    logger.warning("Google Maps search failed for %s in %s: %s", q, city, exc)
+
+        browser.close()
+
+    results: list[dict[str, str]] = []
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        futures = [pool.submit(_crawl_company_site, name, url) for url, name in list(raw_companies.items())[:max_companies]]
+        for fut in as_completed(futures):
+            item = fut.result()
+            if item:
+                results.append(item)
+
+    logger.info("Google Maps discovery found %d companies with HR emails or career pages.", len(results))
+    return results

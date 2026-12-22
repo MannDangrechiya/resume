@@ -10,6 +10,7 @@ import openpyxl
 from bs4 import BeautifulSoup
 from playwright.sync_api import sync_playwright
 
+from company_discovery import discover_google_maps_companies
 from config import Settings
 from db import insert_job_if_new
 
@@ -80,7 +81,7 @@ def _extract_excel_leads(settings: Settings, applied_companies: set[str]) -> lis
 
 def _scrape_public_boards(roles: Iterable[str], locations: Iterable[str]) -> list[dict[str, str]]:
     discovered: list[dict[str, str]] = []
-    queries = [(r, loc) for r in list(roles)[:2] for loc in list(locations)[:2]]
+    queries = [(r, loc) for r in list(roles)[:4] for loc in list(locations)[:6]]
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
@@ -104,8 +105,8 @@ def _scrape_public_boards(roles: Iterable[str], locations: Iterable[str]) -> lis
 
             for source, url in board_urls:
                 try:
-                    page.goto(url, wait_until="domcontentloaded", timeout=25000)
-                    page.wait_for_timeout(2000)
+                    page.goto(url, wait_until="domcontentloaded", timeout=20000)
+                    page.wait_for_timeout(1000)
                     html = page.content()
                     soup = BeautifulSoup(html, "html.parser")
 
@@ -118,16 +119,24 @@ def _scrape_public_boards(roles: Iterable[str], locations: Iterable[str]) -> lis
                         if not any(k in lower_t for k in ("flutter", "android", "mobile", "dart")):
                             continue
                         full_url = urllib.parse.urljoin(url, href)
-                        if full_url.startswith("http"):
-                            discovered.append(
-                                {
-                                    "url": full_url,
-                                    "company": "",
-                                    "role": title[:120],
-                                    "source": source,
-                                    "hr_email": "",
-                                }
-                            )
+                        if not full_url.startswith("http"):
+                            continue
+                        # Keep only actual job posting URLs, skip search/category/pagination links
+                        if source == "simplyhired_in" and "/job/" not in full_url:
+                            continue
+                        if source == "indeed_in" and not any(x in full_url for x in ("/viewjob", "/rc/clk", "jk=")):
+                            continue
+                        if source == "naukri" and "/job-listings-" not in full_url:
+                            continue
+                        discovered.append(
+                            {
+                                "url": full_url,
+                                "company": "",
+                                "role": title[:120],
+                                "source": source,
+                                "hr_email": "",
+                            }
+                        )
                 except Exception as exc:
                     logger.warning("Discovery failed for %s (%s): %s", source, url, exc)
 
@@ -135,11 +144,20 @@ def _scrape_public_boards(roles: Iterable[str], locations: Iterable[str]) -> lis
     return discovered
 
 
-def run_discovery(settings: Settings, max_new: int = 50) -> int:
+def run_discovery(settings: Settings, max_new: int = 100) -> int:
     applied_companies = _load_applied_companies(settings.tracker_xlsx_path)
+    board_jobs = _scrape_public_boards(settings.target_roles, settings.target_locations)
+    maps_companies = discover_google_maps_companies(max_companies=40)
+    excel_leads = _extract_excel_leads(settings, applied_companies)
+
+    # Interleave Google Maps companies, board jobs, and Excel HR email leads
     candidates: list[dict[str, str]] = []
-    candidates.extend(_scrape_public_boards(settings.target_roles, settings.target_locations))
-    candidates.extend(_extract_excel_leads(settings, applied_companies))
+    candidates.extend(maps_companies[: max_new // 3])
+    candidates.extend(board_jobs[: max_new // 3])
+    candidates.extend(excel_leads[: max_new - len(candidates)])
+    if len(candidates) < max_new:
+        remaining = max_new - len(candidates)
+        candidates.extend(board_jobs[max_new // 3 : max_new // 3 + remaining])
 
     inserted = 0
     for item in candidates:
