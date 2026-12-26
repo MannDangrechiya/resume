@@ -281,3 +281,200 @@ def run_discovery(settings: Settings, max_new: int = 150) -> int:
 
     logger.info("Discovery complete: %d new jobs inserted.", inserted)
     return inserted
+
+
+def ingest_vacancies(
+    db_path: Path,
+    vacancies: list,
+    *,
+    config: dict | None = None,
+) -> dict[str, int]:
+    """Centralized Phase 4/5 ingestion pipeline: verify -> deduplicate -> score -> upsert.
+
+    NEVER overwrites existing application statuses (APPLIED_EMAIL, APPLIED_FORM, BOUNCED, etc.).
+    """
+    from config import DISCOVERY_CONFIG
+    from db import upsert_company, upsert_verified_vacancy
+    from job_verifier import (
+        Deduplicator,
+        evaluate_location_eligibility,
+        extract_domain,
+        extract_experience_requirement,
+        normalize_company_name,
+        score_vacancy,
+        verify_vacancy,
+    )
+
+    cfg = config or DISCOVERY_CONFIG
+    dedup = Deduplicator(db_path)
+    summary = {
+        "processed": 0,
+        "inserted": 0,
+        "updated": 0,
+        "duplicates": 0,
+        "verified_active": 0,
+        "verified_closed": 0,
+        "needs_review": 0,
+        "high_match": 0,
+    }
+
+    for vac in vacancies:
+        summary["processed"] += 1
+        dom = vac.company_domain or extract_domain(vac.official_company_url or vac.career_page_url or vac.listing_url)
+        if dom and vac.company:
+            upsert_company(
+                db_path,
+                company_domain=dom,
+                normalized_name=normalize_company_name(vac.company),
+                name=vac.company,
+                official_url=vac.official_company_url,
+                career_url=vac.career_page_url,
+                ats_provider=vac.ats_provider,
+                location=vac.location,
+                company_size=vac.company_size,
+                is_mnc=vac.is_mnc,
+                source=vac.source,
+                source_evidence=vac.source_evidence,
+                verified=bool(vac.ats_provider in ("greenhouse", "lever", "ashby") or vac.source == "official_career_jsonld"),
+            )
+
+        dup_id = dedup.find_duplicate(vac)
+        is_dup = dup_id is not None
+        if is_dup:
+            summary["duplicates"] += 1
+
+        verification = verify_vacancy(vac, is_duplicate=is_dup)
+        match = score_vacancy(vac, verification=verification, config=cfg)
+        loc_ok, loc_class, india_remote, _dist = evaluate_location_eligibility(
+            vac.location, vac.workplace_type, vac.description, config=cfg
+        )
+        exp_label, _exp_elig = extract_experience_requirement(vac.title, vac.description)
+
+        if verification.verification_status == "VERIFIED_ACTIVE":
+            summary["verified_active"] += 1
+        elif verification.verification_status == "VERIFIED_CLOSED":
+            summary["verified_closed"] += 1
+        elif verification.verification_status in ("NEEDS_REVIEW", "UNVERIFIED"):
+            summary["needs_review"] += 1
+        if match.category == "HIGH_MATCH":
+            summary["high_match"] += 1
+
+        tier = 1 if loc_class == "NEARBY_AHMEDABAD" else (2 if loc_class == "INDIA_REMOTE" else 3)
+        job_id, is_new = upsert_verified_vacancy(
+            db_path,
+            url=vac.listing_url,
+            company=vac.company,
+            role=vac.title,
+            source=vac.source,
+            hr_email=vac.hr_email,
+            priority_tier=tier,
+            role_family=classify_role_family(vac.title),
+            company_domain=dom,
+            ats_provider=vac.ats_provider,
+            ats_job_id=vac.ats_job_id,
+            official_company_url=vac.official_company_url,
+            career_page_url=vac.career_page_url,
+            official_listing_url=vac.listing_url if verification.is_official else "",
+            application_url=vac.application_url or vac.listing_url,
+            job_location=vac.location,
+            workplace_type=vac.workplace_type,
+            india_remote_eligible=india_remote,
+            experience_req=exp_label,
+            jd_text=vac.description[:15000],
+            company_size=vac.company_size,
+            verification_status=verification.verification_status if not is_dup else "DUPLICATE",
+            verification_reason=verification.reason,
+            verification_evidence=verification.evidence,
+            verification_confidence=verification.confidence,
+            match_score=match.score,
+            match_category=match.category,
+            match_breakdown_json=match.breakdown_json(),
+            match_explanation=match.explanation_text(),
+            published_at=vac.published_at,
+            duplicate_of_id=dup_id,
+        )
+        dedup.register(job_id, vac)
+        if is_new:
+            summary["inserted"] += 1
+        else:
+            summary["updated"] += 1
+
+    return summary
+
+
+def run_verified_discovery(
+    settings: Settings,
+    *,
+    greenhouse_boards: list[dict[str, str]] | None = None,
+    lever_boards: list[dict[str, str]] | None = None,
+    ashby_boards: list[dict[str, str]] | None = None,
+    career_sites: list[dict[str, str]] | None = None,
+) -> dict:
+    """Safe, read-only discovery scan using documented public ATS feeds & official career pages."""
+    from db import get_conn, init_db
+    from discovery_providers import (
+        AshbyProvider,
+        GreenhouseProvider,
+        LeverProvider,
+        OfficialCareerPageProvider,
+        ProviderRegistry,
+        SmartRecruitersProvider,
+    )
+
+    init_db(settings.db_path)
+
+    # Pull previously registered ATS boards & career sites from companies table if none passed
+    smartrecruiters_boards: list[dict[str, str]] = []
+    if all(x is None for x in (greenhouse_boards, lever_boards, ashby_boards, career_sites)):
+        greenhouse_boards, lever_boards, ashby_boards, career_sites = [], [], [], []
+        with get_conn(settings.db_path) as conn:
+            rows = conn.execute("SELECT * FROM companies").fetchall()
+        for r in rows:
+            entry = {
+                "slug": str(r["ats_slug"] or ""),
+                "company": str(r["name"] or ""),
+                "official_url": str(r["official_url"] or ""),
+                "career_url": str(r["career_url"] or ""),
+                "company_size": str(r["company_size"] or "UNKNOWN"),
+                "is_mnc": bool(r["is_mnc"]),
+            }
+            p = str(r["ats_provider"] or "").lower()
+            if p == "greenhouse" and entry["slug"]:
+                greenhouse_boards.append(entry)
+            elif p == "lever" and entry["slug"]:
+                lever_boards.append(entry)
+            elif p == "ashby" and entry["slug"]:
+                ashby_boards.append(entry)
+            elif p == "smartrecruiters" and entry["slug"]:
+                smartrecruiters_boards.append(entry)
+            elif entry["career_url"]:
+                career_sites.append(entry)
+
+    providers = []
+    if greenhouse_boards:
+        providers.append(GreenhouseProvider(greenhouse_boards))
+    if lever_boards:
+        providers.append(LeverProvider(lever_boards))
+    if ashby_boards:
+        providers.append(AshbyProvider(ashby_boards))
+    if smartrecruiters_boards:
+        providers.append(SmartRecruitersProvider(smartrecruiters_boards))
+    if career_sites:
+        providers.append(OfficialCareerPageProvider(career_sites))
+
+    registry = ProviderRegistry(providers)
+    vacancies, stats = registry.run_all()
+    summary = ingest_vacancies(settings.db_path, vacancies)
+    return {
+        "summary": summary,
+        "providers": [
+            {
+                "provider": s.provider,
+                "companies_scanned": s.companies_scanned,
+                "listings_retrieved": s.listings_retrieved,
+                "errors": s.errors,
+                "last_success_at": s.last_success_at,
+            }
+            for s in stats
+        ],
+    }

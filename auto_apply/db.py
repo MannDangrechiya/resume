@@ -17,14 +17,37 @@ except ZoneInfoNotFoundError:
 
 VALID_STATUSES = {
     "DISCOVERED",
+    "DRAFT",
     "QA_APPROVED",
     "QA_REJECTED",
+    "AWAITING_APPROVAL",
     "APPLIED_FORM",
     "APPLIED_EMAIL",
+    "BOUNCED",
+    "REPLIED",
+    "INTERVIEW",
+    "REJECTED",
     "NEEDS_CAPTCHA",
     "MANUAL_REVIEW",
     "SKIPPED",
     "ERROR",
+}
+
+VERIFICATION_STATUSES = {
+    "VERIFIED_ACTIVE",
+    "VERIFIED_CLOSED",
+    "NEEDS_REVIEW",
+    "UNVERIFIED",
+    "INVALID_LISTING",
+    "DUPLICATE",
+}
+
+MATCH_CATEGORIES = {
+    "HIGH_MATCH",
+    "GOOD_MATCH",
+    "POSSIBLE_MATCH",
+    "NOT_RELEVANT",
+    "NEEDS_MANUAL_REVIEW",
 }
 
 IGNORED_EMAIL_DOMAINS = (
@@ -149,11 +172,16 @@ def ist_today() -> str:
 @contextmanager
 def get_conn(db_path: Path) -> Iterator[sqlite3.Connection]:
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(db_path))
+    conn = sqlite3.connect(str(db_path), timeout=10.0)
     conn.row_factory = sqlite3.Row
     try:
+        conn.execute("PRAGMA busy_timeout = 5000")
+        conn.execute("PRAGMA journal_mode = WAL")
         yield conn
         conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
     finally:
         conn.close()
 
@@ -209,12 +237,140 @@ def init_db(db_path: Path) -> None:
             """
         )
         job_cols = {r["name"] for r in conn.execute("PRAGMA table_info(jobs)").fetchall()}
-        if "qa_notes" not in job_cols:
-            conn.execute("ALTER TABLE jobs ADD COLUMN qa_notes TEXT NOT NULL DEFAULT ''")
-        if "priority_tier" not in job_cols:
-            conn.execute("ALTER TABLE jobs ADD COLUMN priority_tier INTEGER NOT NULL DEFAULT 2")
-        if "role_family" not in job_cols:
-            conn.execute("ALTER TABLE jobs ADD COLUMN role_family TEXT NOT NULL DEFAULT 'flutter'")
+        job_migrations = [
+            ("qa_notes", "ALTER TABLE jobs ADD COLUMN qa_notes TEXT NOT NULL DEFAULT ''"),
+            ("priority_tier", "ALTER TABLE jobs ADD COLUMN priority_tier INTEGER NOT NULL DEFAULT 2"),
+            ("role_family", "ALTER TABLE jobs ADD COLUMN role_family TEXT NOT NULL DEFAULT 'flutter'"),
+            ("company_domain", "ALTER TABLE jobs ADD COLUMN company_domain TEXT NOT NULL DEFAULT ''"),
+            ("email_confidence", "ALTER TABLE jobs ADD COLUMN email_confidence TEXT NOT NULL DEFAULT ''"),
+            ("email_verified_at", "ALTER TABLE jobs ADD COLUMN email_verified_at TEXT NOT NULL DEFAULT ''"),
+            ("email_mx_status", "ALTER TABLE jobs ADD COLUMN email_mx_status TEXT NOT NULL DEFAULT ''"),
+            ("email_source_url", "ALTER TABLE jobs ADD COLUMN email_source_url TEXT NOT NULL DEFAULT ''"),
+            ("email_evidence", "ALTER TABLE jobs ADD COLUMN email_evidence TEXT NOT NULL DEFAULT ''"),
+            ("email_verify_error", "ALTER TABLE jobs ADD COLUMN email_verify_error TEXT NOT NULL DEFAULT ''"),
+            ("email_send_allowed", "ALTER TABLE jobs ADD COLUMN email_send_allowed INTEGER NOT NULL DEFAULT 0"),
+            # Phase 4 + Phase 5 discovery, verification & matching columns
+            ("ats_provider", "ALTER TABLE jobs ADD COLUMN ats_provider TEXT NOT NULL DEFAULT ''"),
+            ("ats_job_id", "ALTER TABLE jobs ADD COLUMN ats_job_id TEXT NOT NULL DEFAULT ''"),
+            ("official_company_url", "ALTER TABLE jobs ADD COLUMN official_company_url TEXT NOT NULL DEFAULT ''"),
+            ("career_page_url", "ALTER TABLE jobs ADD COLUMN career_page_url TEXT NOT NULL DEFAULT ''"),
+            ("official_listing_url", "ALTER TABLE jobs ADD COLUMN official_listing_url TEXT NOT NULL DEFAULT ''"),
+            ("application_url", "ALTER TABLE jobs ADD COLUMN application_url TEXT NOT NULL DEFAULT ''"),
+            ("job_location", "ALTER TABLE jobs ADD COLUMN job_location TEXT NOT NULL DEFAULT ''"),
+            ("workplace_type", "ALTER TABLE jobs ADD COLUMN workplace_type TEXT NOT NULL DEFAULT ''"),
+            ("india_remote_eligible", "ALTER TABLE jobs ADD COLUMN india_remote_eligible TEXT NOT NULL DEFAULT 'UNKNOWN'"),
+            ("experience_req", "ALTER TABLE jobs ADD COLUMN experience_req TEXT NOT NULL DEFAULT 'UNKNOWN'"),
+            ("jd_text", "ALTER TABLE jobs ADD COLUMN jd_text TEXT NOT NULL DEFAULT ''"),
+            ("company_size", "ALTER TABLE jobs ADD COLUMN company_size TEXT NOT NULL DEFAULT 'UNKNOWN'"),
+            ("verification_status", "ALTER TABLE jobs ADD COLUMN verification_status TEXT NOT NULL DEFAULT ''"),
+            ("verification_reason", "ALTER TABLE jobs ADD COLUMN verification_reason TEXT NOT NULL DEFAULT ''"),
+            ("verification_evidence", "ALTER TABLE jobs ADD COLUMN verification_evidence TEXT NOT NULL DEFAULT ''"),
+            ("verification_confidence", "ALTER TABLE jobs ADD COLUMN verification_confidence INTEGER NOT NULL DEFAULT 0"),
+            ("last_checked_at", "ALTER TABLE jobs ADD COLUMN last_checked_at TEXT NOT NULL DEFAULT ''"),
+            ("match_category", "ALTER TABLE jobs ADD COLUMN match_category TEXT NOT NULL DEFAULT ''"),
+            ("match_breakdown_json", "ALTER TABLE jobs ADD COLUMN match_breakdown_json TEXT NOT NULL DEFAULT ''"),
+            ("match_explanation", "ALTER TABLE jobs ADD COLUMN match_explanation TEXT NOT NULL DEFAULT ''"),
+            ("published_at", "ALTER TABLE jobs ADD COLUMN published_at TEXT NOT NULL DEFAULT ''"),
+        ]
+        for col_name, ddl in job_migrations:
+            if col_name not in job_cols:
+                conn.execute(ddl)
+
+        # Phase 4 company registry table
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS companies (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                company_domain TEXT UNIQUE NOT NULL,
+                normalized_name TEXT NOT NULL DEFAULT '',
+                name TEXT NOT NULL DEFAULT '',
+                official_url TEXT NOT NULL DEFAULT '',
+                career_url TEXT NOT NULL DEFAULT '',
+                ats_provider TEXT NOT NULL DEFAULT '',
+                ats_slug TEXT NOT NULL DEFAULT '',
+                location TEXT NOT NULL DEFAULT '',
+                city TEXT NOT NULL DEFAULT '',
+                company_size TEXT NOT NULL DEFAULT 'UNKNOWN',
+                is_mnc INTEGER NOT NULL DEFAULT 0,
+                source TEXT NOT NULL DEFAULT '',
+                source_evidence TEXT NOT NULL DEFAULT '',
+                verified INTEGER NOT NULL DEFAULT 0,
+                first_discovered_at TEXT NOT NULL,
+                last_checked_at TEXT NOT NULL,
+                verification_status TEXT NOT NULL DEFAULT 'UNVERIFIED',
+                verification_reason TEXT NOT NULL DEFAULT '',
+                last_success_at TEXT NOT NULL DEFAULT '',
+                last_error TEXT NOT NULL DEFAULT '',
+                retry_count INTEGER NOT NULL DEFAULT 0,
+                next_retry_at TEXT NOT NULL DEFAULT ''
+            )
+            """
+        )
+        comp_cols = {r["name"] for r in conn.execute("PRAGMA table_info(companies)").fetchall()}
+        comp_migrations = [
+            ("verification_status", "ALTER TABLE companies ADD COLUMN verification_status TEXT NOT NULL DEFAULT 'UNVERIFIED'"),
+            ("verification_reason", "ALTER TABLE companies ADD COLUMN verification_reason TEXT NOT NULL DEFAULT ''"),
+            ("last_success_at", "ALTER TABLE companies ADD COLUMN last_success_at TEXT NOT NULL DEFAULT ''"),
+            ("last_error", "ALTER TABLE companies ADD COLUMN last_error TEXT NOT NULL DEFAULT ''"),
+            ("retry_count", "ALTER TABLE companies ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0"),
+            ("next_retry_at", "ALTER TABLE companies ADD COLUMN next_retry_at TEXT NOT NULL DEFAULT ''"),
+        ]
+        for col_name, ddl in comp_migrations:
+            if col_name not in comp_cols:
+                conn.execute(ddl)
+
+        # Phase 4/5 cross-source tracking for deduplicated vacancies
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS job_sources (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                job_id INTEGER NOT NULL,
+                source TEXT NOT NULL DEFAULT '',
+                source_url TEXT NOT NULL DEFAULT '',
+                ats_provider TEXT NOT NULL DEFAULT '',
+                ats_job_id TEXT NOT NULL DEFAULT '',
+                seen_at TEXT NOT NULL,
+                UNIQUE(job_id, source, source_url)
+            )
+            """
+        )
+
+        # Master Implementation: mandatory approval gate queue
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS approval_requests (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                job_id INTEGER NOT NULL,
+                channel TEXT NOT NULL,
+                target TEXT NOT NULL DEFAULT '',
+                subject TEXT NOT NULL DEFAULT '',
+                preview_text TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'PENDING',
+                note TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                decided_at TEXT NOT NULL DEFAULT ''
+            )
+            """
+        )
+
+        # Master Implementation: idempotent Gmail event tracking
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS gmail_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                message_id TEXT UNIQUE NOT NULL,
+                thread_id TEXT NOT NULL DEFAULT '',
+                job_id INTEGER DEFAULT NULL,
+                event_type TEXT NOT NULL,
+                sender TEXT NOT NULL DEFAULT '',
+                subject TEXT NOT NULL DEFAULT '',
+                matched_by TEXT NOT NULL DEFAULT '',
+                received_at TEXT NOT NULL DEFAULT '',
+                synced_at TEXT NOT NULL
+            )
+            """
+        )
+
         run_cols = {r["name"] for r in conn.execute("PRAGMA table_info(runs)").fetchall()}
         if "qa_approved" not in run_cols:
             conn.execute("ALTER TABLE runs ADD COLUMN qa_approved INTEGER NOT NULL DEFAULT 0")
@@ -222,7 +378,84 @@ def init_db(db_path: Path) -> None:
             conn.execute("ALTER TABLE runs ADD COLUMN qa_rejected INTEGER NOT NULL DEFAULT 0")
         if "manual_review" not in run_cols:
             conn.execute("ALTER TABLE runs ADD COLUMN manual_review INTEGER NOT NULL DEFAULT 0")
+
+        existing_indexes = {
+            r["name"] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'").fetchall()
+        }
+        index_ddls = [
+            ("idx_jobs_status", "CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status)"),
+            ("idx_jobs_tier_status", "CREATE INDEX IF NOT EXISTS idx_jobs_tier_status ON jobs(priority_tier, status)"),
+            ("idx_jobs_hr_email_lower", "CREATE INDEX IF NOT EXISTS idx_jobs_hr_email_lower ON jobs(LOWER(hr_email))"),
+            (
+                "idx_jobs_company_domain_lower",
+                "CREATE INDEX IF NOT EXISTS idx_jobs_company_domain_lower ON jobs(LOWER(company_domain))",
+            ),
+            ("idx_jobs_verification_status", "CREATE INDEX IF NOT EXISTS idx_jobs_verification_status ON jobs(verification_status)"),
+            ("idx_jobs_match_category", "CREATE INDEX IF NOT EXISTS idx_jobs_match_category ON jobs(match_category)"),
+            ("idx_jobs_ats_provider_id", "CREATE INDEX IF NOT EXISTS idx_jobs_ats_provider_id ON jobs(ats_provider, ats_job_id)"),
+            ("idx_job_sources_job_id", "CREATE INDEX IF NOT EXISTS idx_job_sources_job_id ON job_sources(job_id)"),
+            ("idx_companies_norm_name", "CREATE INDEX IF NOT EXISTS idx_companies_norm_name ON companies(normalized_name)"),
+            ("idx_approval_job_status", "CREATE INDEX IF NOT EXISTS idx_approval_job_status ON approval_requests(job_id, status)"),
+            ("idx_gmail_events_job_id", "CREATE INDEX IF NOT EXISTS idx_gmail_events_job_id ON gmail_events(job_id)"),
+        ]
+        for idx_name, ddl in index_ddls:
+            if idx_name not in existing_indexes:
+                conn.execute(ddl)
     backfill_priority_tiers(db_path)
+
+
+def _is_confirmed_bounce_evidence(job_error: str, inv_reason: str) -> bool:
+    """Return True only when text contains actual delivery-failure / DSN evidence."""
+    blob = f"{job_error or ''} {inv_reason or ''}".lower()
+    markers = ("bounce:", "bounce detected", "delivery status notification", "gmail dsn", "550", "554", "nxdomain", "servfail")
+    return any(m in blob for m in markers)
+
+
+def backfill_confirmed_bounces(db_path: Path) -> list[dict[str, Any]]:
+    """Idempotently transition APPLIED_EMAIL rows to BOUNCED when confirmed DSN/bounce evidence exists."""
+    if not db_path.exists():
+        return []
+    updated: list[dict[str, Any]] = []
+    now = _ist_now()
+    with get_conn(db_path) as conn:
+        rows = conn.execute(
+            """
+            SELECT j.id, j.company, j.hr_email, j.error, i.reason AS inv_reason, i.detected_at
+            FROM jobs j
+            JOIN invalid_emails i ON LOWER(TRIM(j.hr_email)) = LOWER(TRIM(i.email))
+            WHERE j.status = 'APPLIED_EMAIL'
+            ORDER BY j.id ASC
+            """
+        ).fetchall()
+        for r in rows:
+            job_err = str(r["error"] or "")
+            inv_reason = str(r["inv_reason"] or "")
+            if not _is_confirmed_bounce_evidence(job_err, inv_reason):
+                continue
+            final_err = job_err if job_err.startswith("BOUNCE:") else f"BOUNCE: {inv_reason}"
+            conn.execute(
+                """
+                UPDATE jobs
+                SET status = 'BOUNCED',
+                    error = ?,
+                    email_confidence = 'BOUNCED',
+                    email_send_allowed = 0,
+                    email_verify_error = ?,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (final_err, inv_reason, now, int(r["id"])),
+            )
+            updated.append(
+                {
+                    "id": int(r["id"]),
+                    "company": str(r["company"] or ""),
+                    "hr_email": str(r["hr_email"] or ""),
+                    "reason": inv_reason,
+                    "detected_at": str(r["detected_at"] or ""),
+                }
+            )
+    return updated
 
 
 def insert_job_if_new(
@@ -309,6 +542,14 @@ def update_job(
     qa_notes: str | None = None,
     hr_email: str | None = None,
     error: str | None = None,
+    company_domain: str | None = None,
+    email_confidence: str | None = None,
+    email_verified_at: str | None = None,
+    email_mx_status: str | None = None,
+    email_source_url: str | None = None,
+    email_evidence: str | None = None,
+    email_verify_error: str | None = None,
+    email_send_allowed: bool | int | None = None,
 ) -> None:
     fields: list[str] = ["updated_at = ?"]
     values: list[Any] = [_ist_now()]
@@ -333,6 +574,30 @@ def update_job(
     if error is not None:
         fields.append("error = ?")
         values.append(error)
+    if company_domain is not None:
+        fields.append("company_domain = ?")
+        values.append(company_domain)
+    if email_confidence is not None:
+        fields.append("email_confidence = ?")
+        values.append(email_confidence)
+    if email_verified_at is not None:
+        fields.append("email_verified_at = ?")
+        values.append(email_verified_at)
+    if email_mx_status is not None:
+        fields.append("email_mx_status = ?")
+        values.append(email_mx_status)
+    if email_source_url is not None:
+        fields.append("email_source_url = ?")
+        values.append(email_source_url)
+    if email_evidence is not None:
+        fields.append("email_evidence = ?")
+        values.append(email_evidence)
+    if email_verify_error is not None:
+        fields.append("email_verify_error = ?")
+        values.append(email_verify_error)
+    if email_send_allowed is not None:
+        fields.append("email_send_allowed = ?")
+        values.append(1 if email_send_allowed else 0)
 
     values.append(job_id)
     with get_conn(db_path) as conn:
@@ -458,6 +723,456 @@ def is_domain_in_cooldown(
             if row is not None:
                 return True
     return False
+
+
+def upsert_company(
+    db_path: Path,
+    *,
+    company_domain: str,
+    normalized_name: str = "",
+    name: str = "",
+    official_url: str = "",
+    career_url: str = "",
+    ats_provider: str = "",
+    ats_slug: str = "",
+    location: str = "",
+    city: str = "",
+    company_size: str = "UNKNOWN",
+    is_mnc: bool = False,
+    source: str = "",
+    source_evidence: str = "",
+    verified: bool = False,
+    verification_status: str = "",
+    verification_reason: str = "",
+    last_success_at: str = "",
+    last_error: str = "",
+    retry_count: int | None = None,
+    next_retry_at: str = "",
+) -> int | None:
+    dom = (company_domain or "").strip().lower().removeprefix("www.")
+    if not dom:
+        return None
+    now = _ist_now()
+    eff_vstatus = verification_status or ("VERIFIED" if verified else "UNVERIFIED")
+    with get_conn(db_path) as conn:
+        existing = conn.execute("SELECT id FROM companies WHERE LOWER(company_domain) = ?", (dom,)).fetchone()
+        if existing:
+            conn.execute(
+                """
+                UPDATE companies
+                SET normalized_name = CASE WHEN ? != '' THEN ? ELSE normalized_name END,
+                    name = CASE WHEN ? != '' THEN ? ELSE name END,
+                    official_url = CASE WHEN ? != '' THEN ? ELSE official_url END,
+                    career_url = CASE WHEN ? != '' THEN ? ELSE career_url END,
+                    ats_provider = CASE WHEN ? != '' THEN ? ELSE ats_provider END,
+                    ats_slug = CASE WHEN ? != '' THEN ? ELSE ats_slug END,
+                    location = CASE WHEN ? != '' THEN ? ELSE location END,
+                    city = CASE WHEN ? != '' THEN ? ELSE city END,
+                    company_size = CASE WHEN ? != 'UNKNOWN' THEN ? ELSE company_size END,
+                    is_mnc = CASE WHEN ? = 1 THEN 1 ELSE is_mnc END,
+                    source_evidence = CASE WHEN ? != '' THEN ? ELSE source_evidence END,
+                    verified = CASE WHEN ? = 1 THEN 1 ELSE verified END,
+                    verification_status = CASE WHEN ? != '' THEN ? ELSE verification_status END,
+                    verification_reason = CASE WHEN ? != '' THEN ? ELSE verification_reason END,
+                    last_success_at = CASE WHEN ? != '' THEN ? ELSE last_success_at END,
+                    last_error = ?,
+                    retry_count = COALESCE(?, retry_count),
+                    next_retry_at = ?,
+                    last_checked_at = ?
+                WHERE id = ?
+                """,
+                (
+                    normalized_name, normalized_name,
+                    name, name,
+                    official_url, official_url,
+                    career_url, career_url,
+                    ats_provider, ats_provider,
+                    ats_slug, ats_slug,
+                    location, location,
+                    city, city,
+                    company_size, company_size,
+                    1 if is_mnc else 0,
+                    source_evidence, source_evidence,
+                    1 if verified else 0,
+                    verification_status, verification_status,
+                    verification_reason, verification_reason,
+                    last_success_at, last_success_at,
+                    last_error,
+                    retry_count,
+                    next_retry_at,
+                    now,
+                    int(existing["id"]),
+                ),
+            )
+            return int(existing["id"])
+        cur = conn.execute(
+            """
+            INSERT INTO companies (
+                company_domain, normalized_name, name, official_url, career_url,
+                ats_provider, ats_slug, location, city, company_size, is_mnc,
+                source, source_evidence, verified, verification_status, verification_reason,
+                last_success_at, last_error, retry_count, next_retry_at,
+                first_discovered_at, last_checked_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                dom, normalized_name, name, official_url, career_url,
+                ats_provider, ats_slug, location, city, company_size or "UNKNOWN",
+                1 if is_mnc else 0, source, source_evidence, 1 if verified else 0,
+                eff_vstatus, verification_reason, last_success_at, last_error,
+                int(retry_count or 0), next_retry_at, now, now,
+            ),
+        )
+        return int(cur.lastrowid)
+
+
+def get_companies_for_enrichment(
+    db_path: Path,
+    *,
+    limit: int = 25,
+    offset: int = 0,
+    include_verified: bool = False,
+) -> list[dict[str, Any]]:
+    now = _ist_now()
+    with get_conn(db_path) as conn:
+        if include_verified:
+            rows = conn.execute(
+                "SELECT * FROM companies ORDER BY last_checked_at ASC, id ASC LIMIT ? OFFSET ?",
+                (int(limit), int(offset)),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT * FROM companies
+                WHERE verified = 0
+                  AND (next_retry_at = '' OR next_retry_at <= ?)
+                ORDER BY retry_count ASC, last_checked_at ASC, id ASC
+                LIMIT ? OFFSET ?
+                """,
+                (now, int(limit), int(offset)),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def get_discovery_coverage_stats(db_path: Path) -> dict[str, Any]:
+    if not db_path.exists():
+        return {}
+    with get_conn(db_path) as conn:
+        total_companies = conn.execute("SELECT COUNT(*) FROM companies").fetchone()[0]
+        verified_companies = conn.execute("SELECT COUNT(*) FROM companies WHERE verified = 1").fetchone()[0]
+        review_companies = conn.execute(
+            "SELECT COUNT(*) FROM companies WHERE verification_status IN ('NEEDS_REVIEW', 'UNVERIFIED')"
+        ).fetchone()[0]
+        scanned_companies = conn.execute("SELECT COUNT(*) FROM companies WHERE last_success_at != ''").fetchone()[0]
+        failed_companies = conn.execute("SELECT COUNT(*) FROM companies WHERE last_error != ''").fetchone()[0]
+        last_scan_row = conn.execute("SELECT MAX(last_success_at) FROM companies").fetchone()[0]
+        verified_active = conn.execute("SELECT COUNT(*) FROM jobs WHERE verification_status = 'VERIFIED_ACTIVE'").fetchone()[0]
+        india_remote = conn.execute("SELECT COUNT(*) FROM jobs WHERE india_remote_eligible = 'YES'").fetchone()[0]
+        fresher_jobs = conn.execute(
+            "SELECT COUNT(*) FROM jobs WHERE experience_req IN ('FRESHER', 'ENTRY_LEVEL', 'JUNIOR', 'INTERNSHIP', '0_1_YEARS', '0_2_YEARS', 'FRESHER_0_1')"
+        ).fetchone()[0]
+        total_jobs = conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0]
+        return {
+            "total_companies": int(total_companies),
+            "verified_companies": int(verified_companies),
+            "review_companies": int(review_companies),
+            "scanned_companies": int(scanned_companies),
+            "failed_companies": int(failed_companies),
+            "last_successful_scan": str(last_scan_row or ""),
+            "total_jobs": int(total_jobs),
+            "verified_active_jobs": int(verified_active),
+            "india_remote_jobs": int(india_remote),
+            "fresher_jobs": int(fresher_jobs),
+        }
+
+
+def record_job_source(
+    db_path: Path,
+    *,
+    job_id: int,
+    source: str,
+    source_url: str,
+    ats_provider: str = "",
+    ats_job_id: str = "",
+) -> None:
+    now = _ist_now()
+    with get_conn(db_path) as conn:
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO job_sources (job_id, source, source_url, ats_provider, ats_job_id, seen_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (int(job_id), source.strip(), source_url.strip(), ats_provider.strip(), ats_job_id.strip(), now),
+        )
+
+
+def upsert_verified_vacancy(
+    db_path: Path,
+    *,
+    url: str,
+    company: str = "",
+    role: str = "",
+    source: str = "",
+    hr_email: str = "",
+    priority_tier: int = 2,
+    role_family: str = "flutter",
+    company_domain: str = "",
+    ats_provider: str = "",
+    ats_job_id: str = "",
+    official_company_url: str = "",
+    career_page_url: str = "",
+    official_listing_url: str = "",
+    application_url: str = "",
+    job_location: str = "",
+    workplace_type: str = "",
+    india_remote_eligible: str = "UNKNOWN",
+    experience_req: str = "UNKNOWN",
+    jd_text: str = "",
+    company_size: str = "UNKNOWN",
+    verification_status: str = "UNVERIFIED",
+    verification_reason: str = "",
+    verification_evidence: str = "",
+    verification_confidence: int = 0,
+    match_score: int | None = None,
+    match_category: str = "",
+    match_breakdown_json: str = "",
+    match_explanation: str = "",
+    published_at: str = "",
+    duplicate_of_id: int | None = None,
+) -> tuple[int, bool]:
+    """Insert or idempotently update a discovered vacancy WITHOUT overwriting application history.
+
+    Returns (job_id, is_new_insert).
+    """
+    if verification_status and verification_status not in VERIFICATION_STATUSES:
+        raise ValueError(f"Invalid verification_status: {verification_status}")
+    if match_category and match_category not in MATCH_CATEGORIES:
+        raise ValueError(f"Invalid match_category: {match_category}")
+
+    now = _ist_now()
+    canonical_url = url.strip()
+    is_new = False
+
+    with get_conn(db_path) as conn:
+        target_id = duplicate_of_id
+        if target_id is None and ats_provider and ats_job_id:
+            row = conn.execute(
+                "SELECT id FROM jobs WHERE ats_provider = ? AND ats_job_id = ? LIMIT 1",
+                (ats_provider.strip(), ats_job_id.strip()),
+            ).fetchone()
+            if row:
+                target_id = int(row["id"])
+        if target_id is None:
+            row = conn.execute("SELECT id FROM jobs WHERE url = ? LIMIT 1", (canonical_url,)).fetchone()
+            if row:
+                target_id = int(row["id"])
+
+        if target_id is not None:
+            # Update verification/discovery metadata ONLY — NEVER overwrite jobs.status!
+            conn.execute(
+                """
+                UPDATE jobs
+                SET company = CASE WHEN company = '' AND ? != '' THEN ? ELSE company END,
+                    company_domain = CASE WHEN company_domain = '' AND ? != '' THEN ? ELSE company_domain END,
+                    ats_provider = CASE WHEN ats_provider = '' AND ? != '' THEN ? ELSE ats_provider END,
+                    ats_job_id = CASE WHEN ats_job_id = '' AND ? != '' THEN ? ELSE ats_job_id END,
+                    official_company_url = CASE WHEN ? != '' THEN ? ELSE official_company_url END,
+                    career_page_url = CASE WHEN ? != '' THEN ? ELSE career_page_url END,
+                    official_listing_url = CASE WHEN ? != '' THEN ? ELSE official_listing_url END,
+                    application_url = CASE WHEN ? != '' THEN ? ELSE application_url END,
+                    job_location = CASE WHEN ? != '' THEN ? ELSE job_location END,
+                    workplace_type = CASE WHEN ? != '' THEN ? ELSE workplace_type END,
+                    india_remote_eligible = CASE WHEN ? != 'UNKNOWN' THEN ? ELSE india_remote_eligible END,
+                    experience_req = CASE WHEN ? != 'UNKNOWN' THEN ? ELSE experience_req END,
+                    jd_text = CASE WHEN ? != '' THEN ? ELSE jd_text END,
+                    company_size = CASE WHEN ? != 'UNKNOWN' THEN ? ELSE company_size END,
+                    verification_status = ?,
+                    verification_reason = ?,
+                    verification_evidence = ?,
+                    verification_confidence = ?,
+                    match_score = COALESCE(?, match_score),
+                    match_category = CASE WHEN ? != '' THEN ? ELSE match_category END,
+                    match_breakdown_json = CASE WHEN ? != '' THEN ? ELSE match_breakdown_json END,
+                    match_explanation = CASE WHEN ? != '' THEN ? ELSE match_explanation END,
+                    published_at = CASE WHEN ? != '' THEN ? ELSE published_at END,
+                    last_checked_at = ?,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    company.strip(), company.strip(),
+                    company_domain.strip(), company_domain.strip(),
+                    ats_provider.strip(), ats_provider.strip(),
+                    ats_job_id.strip(), ats_job_id.strip(),
+                    official_company_url.strip(), official_company_url.strip(),
+                    career_page_url.strip(), career_page_url.strip(),
+                    official_listing_url.strip(), official_listing_url.strip(),
+                    application_url.strip(), application_url.strip(),
+                    job_location.strip(), job_location.strip(),
+                    workplace_type.strip(), workplace_type.strip(),
+                    india_remote_eligible, india_remote_eligible,
+                    experience_req, experience_req,
+                    jd_text, jd_text,
+                    company_size, company_size,
+                    verification_status,
+                    verification_reason,
+                    verification_evidence,
+                    int(verification_confidence),
+                    match_score,
+                    match_category, match_category,
+                    match_breakdown_json, match_breakdown_json,
+                    match_explanation, match_explanation,
+                    published_at, published_at,
+                    now,
+                    now,
+                    target_id,
+                ),
+            )
+            job_id = target_id
+        else:
+            cur = conn.execute(
+                """
+                INSERT INTO jobs (
+                    url, company, role, source, hr_email, priority_tier, role_family,
+                    status, match_score, company_domain,
+                    ats_provider, ats_job_id, official_company_url, career_page_url,
+                    official_listing_url, application_url, job_location, workplace_type,
+                    india_remote_eligible, experience_req, jd_text, company_size,
+                    verification_status, verification_reason, verification_evidence,
+                    verification_confidence, last_checked_at, match_category,
+                    match_breakdown_json, match_explanation, published_at,
+                    created_at, updated_at
+                ) VALUES (
+                    ?, ?, ?, ?, ?, ?, ?,
+                    'DISCOVERED', ?, ?,
+                    ?, ?, ?, ?,
+                    ?, ?, ?, ?,
+                    ?, ?, ?, ?,
+                    ?, ?, ?,
+                    ?, ?, ?,
+                    ?, ?, ?,
+                    ?, ?
+                )
+                """,
+                (
+                    canonical_url, company.strip(), role.strip(), source.strip(), hr_email.strip(),
+                    int(priority_tier), role_family.strip() or "flutter", match_score, company_domain.strip(),
+                    ats_provider.strip(), ats_job_id.strip(), official_company_url.strip(), career_page_url.strip(),
+                    official_listing_url.strip(), application_url.strip(), job_location.strip(), workplace_type.strip(),
+                    india_remote_eligible, experience_req, jd_text, company_size,
+                    verification_status, verification_reason, verification_evidence,
+                    int(verification_confidence), now, match_category,
+                    match_breakdown_json, match_explanation, published_at,
+                    now, now,
+                ),
+            )
+            job_id = int(cur.lastrowid)
+            is_new = True
+
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO job_sources (job_id, source, source_url, ats_provider, ats_job_id, seen_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (job_id, source.strip(), canonical_url, ats_provider.strip(), ats_job_id.strip(), now),
+        )
+    return job_id, is_new
+
+
+def create_approval_request(
+    db_path: Path,
+    *,
+    job_id: int,
+    channel: str,
+    target: str = "",
+    subject: str = "",
+    preview_text: str = "",
+    note: str = "",
+) -> int:
+    """Create or reuse a PENDING approval request for a job before any real send/submit."""
+    now = _ist_now()
+    with get_conn(db_path) as conn:
+        existing = conn.execute(
+            "SELECT id FROM approval_requests WHERE job_id = ? AND status = 'PENDING' ORDER BY id DESC LIMIT 1",
+            (int(job_id),),
+        ).fetchone()
+        if existing:
+            return int(existing["id"])
+        cur = conn.execute(
+            """
+            INSERT INTO approval_requests (job_id, channel, target, subject, preview_text, status, note, created_at)
+            VALUES (?, ?, ?, ?, ?, 'PENDING', ?, ?)
+            """,
+            (int(job_id), channel.strip(), target.strip(), subject.strip(), preview_text.strip(), note.strip(), now),
+        )
+        return int(cur.lastrowid)
+
+
+def decide_approval_request(
+    db_path: Path,
+    request_id: int,
+    *,
+    approved: bool,
+    note: str = "",
+) -> bool:
+    """Approve or reject a queued approval request explicitly."""
+    new_status = "APPROVED" if approved else "REJECTED"
+    now = _ist_now()
+    with get_conn(db_path) as conn:
+        cur = conn.execute(
+            "UPDATE approval_requests SET status = ?, note = ?, decided_at = ? WHERE id = ?",
+            (new_status, note.strip(), now, int(request_id)),
+        )
+        return cur.rowcount > 0
+
+
+def is_job_approved(db_path: Path, job_id: int) -> bool:
+    """Return True ONLY if an explicit APPROVED approval_request exists for `job_id`."""
+    if not db_path.exists():
+        return False
+    with get_conn(db_path) as conn:
+        row = conn.execute(
+            "SELECT 1 FROM approval_requests WHERE job_id = ? AND status = 'APPROVED' LIMIT 1",
+            (int(job_id),),
+        ).fetchone()
+        return row is not None
+
+
+def mark_approval_executed(db_path: Path, job_id: int) -> None:
+    with get_conn(db_path) as conn:
+        conn.execute(
+            "UPDATE approval_requests SET status = 'EXECUTED' WHERE job_id = ? AND status = 'APPROVED'",
+            (int(job_id),),
+        )
+
+
+def record_gmail_event(
+    db_path: Path,
+    *,
+    message_id: str,
+    event_type: str,
+    thread_id: str = "",
+    job_id: int | None = None,
+    sender: str = "",
+    subject: str = "",
+    matched_by: str = "",
+    received_at: str = "",
+) -> bool:
+    """Idempotently record a Gmail tracking event (returns True if newly inserted)."""
+    mid = (message_id or "").strip()
+    if not mid:
+        return False
+    now = _ist_now()
+    with get_conn(db_path) as conn:
+        cur = conn.execute(
+            """
+            INSERT OR IGNORE INTO gmail_events (
+                message_id, thread_id, job_id, event_type, sender, subject, matched_by, received_at, synced_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (mid, thread_id.strip(), job_id, event_type.strip().upper(), sender.strip(), subject.strip(), matched_by.strip(), received_at.strip(), now),
+        )
+        return cur.rowcount > 0
 
 
 def export_manual_queues(db_path: Path, exports_dir: Path) -> tuple[Path, Path]:

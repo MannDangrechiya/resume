@@ -32,6 +32,45 @@ def _resolve_path(raw: str | None, default_rel: str) -> Path:
     return (BASE_DIR / p).resolve()
 
 
+DISCOVERY_CONFIG: dict[str, object] = {
+    "primary_location": "Ahmedabad, Gujarat, India",
+    "nearby_radius_km": 50,
+    "include_india_remote": True,
+    "experience_level": "fresher",
+    "company_scope": "all",
+    "prioritize_mncs": True,
+    "include_startups": True,
+    "include_small_companies": True,
+    "include_medium_companies": True,
+    "include_large_companies": True,
+}
+
+MATCH_WEIGHTS: dict[str, int] = {
+    "flutter_relevance": 30,
+    "experience_eligibility": 25,
+    "location_compatibility": 15,
+    "skills_match": 15,
+    "role_relevance": 10,
+    "listing_quality": 5,
+}
+
+# Verified candidate facts from existing profile/resume (never fabricate beyond these)
+CANDIDATE_KNOWN_SKILLS: tuple[str, ...] = (
+    "flutter",
+    "dart",
+    "provider",
+    "getx",
+    "firebase",
+    "rest api",
+    "rest apis",
+    "git",
+    "shorebird",
+    "android",
+    "mobile",
+    "bloc",
+)
+
+
 @dataclass(frozen=True)
 class Settings:
     gemini_api_key: str
@@ -49,6 +88,7 @@ class Settings:
     max_daily_applications: int
     auto_send_emails: bool
     auto_submit_forms: bool
+    require_explicit_approval: bool
     applicant_name: str
     applicant_phone: str
     applicant_email: str
@@ -97,8 +137,9 @@ def get_settings() -> Settings:
             ["Ahmedabad", "Gandhinagar", "Remote India"],
         ),
         max_daily_applications=int(os.getenv("MAX_DAILY_APPLICATIONS", "100")),
-        auto_send_emails=_parse_bool(os.getenv("AUTO_SEND_EMAILS"), True),
-        auto_submit_forms=_parse_bool(os.getenv("AUTO_SUBMIT_FORMS"), True),
+        auto_send_emails=_parse_bool(os.getenv("AUTO_SEND_EMAILS"), False),
+        auto_submit_forms=_parse_bool(os.getenv("AUTO_SUBMIT_FORMS"), False),
+        require_explicit_approval=_parse_bool(os.getenv("REQUIRE_EXPLICIT_APPROVAL"), True),
         applicant_name=os.getenv("APPLICANT_NAME", "Mann Dangrechiya").strip(),
         applicant_phone=os.getenv("APPLICANT_PHONE", "+91 8866945433").strip(),
         applicant_email=os.getenv("APPLICANT_EMAIL", "manndangrechiya@gmail.com").strip(),

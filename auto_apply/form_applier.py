@@ -9,9 +9,10 @@ from pathlib import Path
 from playwright.sync_api import Locator, Page, TimeoutError as PlaywrightTimeoutError, sync_playwright
 import httpx
 
-from company_discovery import _pick_best_email
+from ats_adapters import detect_adapter, detect_text_barriers, is_confirmed_submission
 from config import Settings
-from discover import EMAIL_RE, is_non_application_url
+from discover import is_non_application_url
+from email_verifier import pick_verified_recruitment_email
 
 logger = logging.getLogger(__name__)
 
@@ -50,11 +51,11 @@ class FormResult:
     fallback_email: str = ""
 
 
-def _extract_verified_hr_email(html: str) -> str:
+def _extract_verified_hr_email(html: str, source_url: str = "", db_path: Path | None = None) -> str:
     if not html:
         return ""
-    emails = EMAIL_RE.findall(html)
-    return _pick_best_email(emails)
+    verified = pick_verified_recruitment_email(html, source_url=source_url, db_path=db_path, check_mx=True)
+    return verified.email if verified else ""
 
 
 def _is_auth_wall(page: Page) -> bool:
@@ -170,7 +171,7 @@ def apply_via_form(
 
             if _is_auth_wall(page):
                 page.screenshot(path=str(proof_file), full_page=True)
-                fb_email = _extract_verified_hr_email(page_html)
+                fb_email = _extract_verified_hr_email(page_html, source_url=page.url or url, db_path=settings.db_path)
                 if fb_email:
                     return FormResult(
                         status="FALLBACK_EMAIL",
@@ -186,6 +187,17 @@ def apply_via_form(
                     error="ERR_AUTH_WALL: login/auth wall detected without HR email",
                 )
 
+            barriers = detect_text_barriers(page.inner_text("body")[:12000])
+            if barriers.blocked:
+                page.screenshot(path=str(proof_file), full_page=True)
+                return FormResult(
+                    status="MANUAL_REVIEW",
+                    proof_path=str(proof_file),
+                    error_code=f"ERR_{barriers.barrier_type}",
+                    error=f"ERR_{barriers.barrier_type}: {'; '.join(barriers.reasons)}",
+                )
+
+            _adapter = detect_adapter(page.url or url)
             filled_count = 0
             for ok in (
                 _fill_first(page, ["input[name*='name' i]", "input[id*='name' i]", "input[placeholder*='name' i]"], settings.applicant_name),
@@ -221,7 +233,7 @@ def apply_via_form(
                     if (not has_real_input or filled_count < 2)
                     else "No visible, enabled application submit button found"
                 )
-                fb_email = _extract_verified_hr_email(page_html)
+                fb_email = _extract_verified_hr_email(page_html, source_url=page.url or url, db_path=settings.db_path)
                 if fb_email:
                     return FormResult(
                         status="FALLBACK_EMAIL",
@@ -248,7 +260,7 @@ def apply_via_form(
             page.screenshot(path=str(proof_file), full_page=True)
 
             body_text = page.inner_text("body")
-            if CONFIRMATION_RE.search(body_text) or page.url != url_before:
+            if is_confirmed_submission(url_before, page.url, body_text, CONFIRMATION_RE):
                 logger.info("Form submitted & confirmed for %s", url)
                 return FormResult(status="APPLIED_FORM", proof_path=str(proof_file))
 
@@ -266,7 +278,11 @@ def apply_via_form(
             if "ERR_HTTP2" in msg:
                 try:
                     resp = httpx.get(url, headers={"User-Agent": USER_AGENT}, timeout=6.0, follow_redirects=True)
-                    fb_email = _extract_verified_hr_email(resp.text) if resp.status_code < 400 else ""
+                    fb_email = (
+                        _extract_verified_hr_email(resp.text, source_url=str(resp.url), db_path=settings.db_path)
+                        if resp.status_code < 400
+                        else ""
+                    )
                     if fb_email:
                         return FormResult(
                             status="FALLBACK_EMAIL",

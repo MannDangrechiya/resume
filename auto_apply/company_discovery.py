@@ -10,13 +10,68 @@ from bs4 import BeautifulSoup
 from playwright.sync_api import sync_playwright
 
 from db import IGNORED_EMAIL_DOMAINS, is_blocked_email_domain
+from email_verifier import extract_emails_from_html
 
 logger = logging.getLogger(__name__)
 
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 FLUTTER_RE = re.compile(r"\b(flutter|dart)\b", re.IGNORECASE)
-BLOCKED_EMAIL_PREFIXES = ("info@", "admin@", "sales@", "noreply@", "no-reply@", "support@")
-PREFERRED_EMAIL_PREFIXES = ("hr@", "careers@", "career@", "jobs@", "talent@", "recruit", "hiring@", "hello@")
+BLOCKED_EMAIL_PREFIXES = (
+    "info@",
+    "admin@",
+    "sales@",
+    "noreply@",
+    "no-reply@",
+    "donotreply@",
+    "support@",
+    "name@",
+    "example@",
+    "john@",
+    "johndoe@",
+    "jane@",
+    "customercare@",
+    "customer@",
+    "report2",
+    "whistle",
+    "ethics@",
+    "compliance@",
+    "biz@",
+    "business@",
+    "services@",
+    "inquiries",
+    "inquiry",
+    "enquiries",
+    "enquiry",
+    "marketing@",
+    "billing@",
+    "accounts@",
+    "finance@",
+    "helpdesk@",
+    "grievance@",
+    "pr@",
+    "press@",
+    "media@",
+    "investor",
+    "legal@",
+    "privacy@",
+    "dpo@",
+    "security@",
+    "abuse@",
+    "webmaster@",
+    "info.de@",
+)
+BLOCKED_EMAIL_SUBSTRINGS = (
+    "-sales@",
+    "report2",
+    "customercare",
+    "noreply",
+    "no-reply",
+    "sentry",
+    "wixpress",
+    "schema.org",
+    "whistleblower",
+)
+PREFERRED_EMAIL_PREFIXES = ("hr@", "careers@", "career@", "jobs@", "talent@", "recruit", "hiring@")
 
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -51,6 +106,8 @@ def _pick_best_email(emails: list[str]) -> str:
         if is_blocked_email_domain(low):
             continue
         if low.startswith(BLOCKED_EMAIL_PREFIXES):
+            continue
+        if any(sub in low for sub in BLOCKED_EMAIL_SUBSTRINGS):
             continue
         if low.endswith((".png", ".jpg", ".jpeg", ".svg", ".webp", ".gif")):
             continue
@@ -88,7 +145,7 @@ def _crawl_company_site(
                     if resp.status_code >= 400 or "text/html" not in resp.headers.get("content-type", ""):
                         continue
                     html = resp.text
-                    found_emails.extend(EMAIL_RE.findall(html))
+                    found_emails.extend(e for e, _ev in extract_emails_from_html(html, source_url=str(resp.url)))
 
                     soup = BeautifulSoup(html, "html.parser")
                     if any(k in page_url for k in ("/careers", "/jobs")):

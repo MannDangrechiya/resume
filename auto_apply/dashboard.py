@@ -648,6 +648,11 @@ def _load_db_data(db_path: Path, proofs_dir: Path, resume_root: Path | None = No
     jobs_out: list[dict[str, Any]] = []
     runs_out: list[dict[str, Any]] = []
     invalid_out: list[dict[str, Any]] = []
+    companies_out: list[dict[str, Any]] = []
+    approvals_out: list[dict[str, Any]] = []
+    gmail_events_out: list[dict[str, Any]] = []
+    sources_by_job: dict[int, list[str]] = {}
+    coverage_stats: dict[str, Any] = {}
     invalid_set: set[str] = set()
 
     proof_index = _build_proof_index(proofs_dir)
@@ -682,6 +687,39 @@ def _load_db_data(db_path: Path, proofs_dir: Path, resume_root: Path | None = No
                 for r in conn.execute("SELECT * FROM runs ORDER BY id DESC").fetchall():
                     runs_out.append(dict(r))
 
+            if "approval_requests" in tables:
+                for r in conn.execute("SELECT * FROM approval_requests ORDER BY id DESC LIMIT 200").fetchall():
+                    approvals_out.append(dict(r))
+
+            if "gmail_events" in tables:
+                for r in conn.execute("SELECT * FROM gmail_events ORDER BY id DESC LIMIT 200").fetchall():
+                    gmail_events_out.append(dict(r))
+
+            if "job_sources" in tables:
+                for r in conn.execute("SELECT job_id, source, source_url FROM job_sources ORDER BY id ASC").fetchall():
+                    sources_by_job.setdefault(int(r["job_id"]), []).append(f"{r['source']}: {r['source_url']}")
+
+            if "companies" in tables:
+                active_by_dom: dict[str, int] = {}
+                if "jobs" in tables:
+                    for r in conn.execute(
+                        "SELECT LOWER(company_domain) AS dom, COUNT(*) AS cnt FROM jobs WHERE verification_status = 'VERIFIED_ACTIVE' AND company_domain != '' GROUP BY LOWER(company_domain)"
+                    ).fetchall():
+                        active_by_dom[str(r["dom"])] = int(r["cnt"])
+                for r in conn.execute("SELECT * FROM companies ORDER BY verified DESC, last_checked_at DESC, id ASC").fetchall():
+                    cd = dict(r)
+                    dom = str(cd.get("company_domain") or "").lower()
+                    cd["active_jobs_count"] = active_by_dom.get(dom, 0)
+                    companies_out.append(cd)
+                coverage_stats = {
+                    "total_companies": len(companies_out),
+                    "verified_companies": sum(1 for c in companies_out if c.get("verified")),
+                    "review_companies": sum(1 for c in companies_out if c.get("verification_status") in ("NEEDS_REVIEW", "UNVERIFIED")),
+                    "scanned_companies": sum(1 for c in companies_out if c.get("last_success_at")),
+                    "failed_companies": sum(1 for c in companies_out if c.get("last_error")),
+                    "last_successful_scan": max((str(c.get("last_success_at") or "") for c in companies_out), default=""),
+                }
+
             if "jobs" in tables:
                 for r in conn.execute("SELECT * FROM jobs ORDER BY id DESC").fetchall():
                     row = dict(r)
@@ -706,7 +744,8 @@ def _load_db_data(db_path: Path, proofs_dir: Path, resume_root: Path | None = No
                     }
                     city = _infer_city(row_for_city)
                     tier_val = _compute_priority_tier(city, source)
-                    is_bounced = bool(hr_email) and hr_email.lower() in invalid_set
+                    status_val = str(row.get("status") or "DISCOVERED").strip()
+                    is_bounced = (status_val == "BOUNCED") or (bool(hr_email) and hr_email.lower() in invalid_set)
 
                     if url:
                         seen_urls.add(url.rstrip("/").lower())
@@ -727,12 +766,29 @@ def _load_db_data(db_path: Path, proofs_dir: Path, resume_root: Path | None = No
                             "city": city,
                             "priority_tier": tier_val,
                             "tier": tier_val,
-                            "status": str(row.get("status") or "DISCOVERED").strip(),
+                            "status": status_val,
                             "method": _infer_method(row),
                             "hr_email": hr_email,
                             "email_flag": _email_flag(hr_email),
                             "url": url,
                             "match_score": row.get("match_score"),
+                            "match_category": str(row.get("match_category") or ""),
+                            "match_explanation": str(row.get("match_explanation") or ""),
+                            "verification_status": str(row.get("verification_status") or ""),
+                            "verification_reason": str(row.get("verification_reason") or ""),
+                            "ats_provider": str(row.get("ats_provider") or ""),
+                            "job_location": str(row.get("job_location") or ""),
+                            "india_remote_eligible": str(row.get("india_remote_eligible") or "UNKNOWN"),
+                            "experience_req": str(row.get("experience_req") or "UNKNOWN"),
+                            "company_size": str(row.get("company_size") or "UNKNOWN"),
+                            "last_checked_at": str(row.get("last_checked_at") or ""),
+                            "jd_text": str(row.get("jd_text") or "")[:4000],
+                            "official_company_url": str(row.get("official_company_url") or ""),
+                            "career_page_url": str(row.get("career_page_url") or ""),
+                            "official_listing_url": str(row.get("official_listing_url") or ""),
+                            "application_url": str(row.get("application_url") or ""),
+                            "workplace_type": str(row.get("workplace_type") or ""),
+                            "discovery_sources": sources_by_job.get(job_id, []),
                             "reason": err_text or qa_text,
                             "is_bounced": is_bounced,
                             "proof": proof_index.get(job_id, ""),
@@ -821,6 +877,10 @@ def _load_db_data(db_path: Path, proofs_dir: Path, resume_root: Path | None = No
         "jobs": jobs_out,
         "runs": runs_out,
         "invalid_emails": invalid_out,
+        "companies": companies_out,
+        "approval_requests": approvals_out,
+        "gmail_events": gmail_events_out,
+        "coverage_stats": coverage_stats,
         "tracker_sheets": tracker_sheets,
         "city_coords": {k: [v[0], v[1]] for k, v in CITY_COORDS.items()},
         "city_svg_coords": {k: [v[0], v[1]] for k, v in CITY_SVG_COORDS.items()},
@@ -833,7 +893,7 @@ def _render_html(payload: dict[str, Any]) -> str:
 <html lang="en" data-theme="dark">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>Auto-Apply Tracker Dashboard</title>
   <link
     rel="stylesheet"
@@ -842,233 +902,717 @@ def _render_html(payload: dict[str, Any]) -> str:
   />
   <style>
     :root, [data-theme="dark"] {{
-      --bg: #0f172a;
-      --surface: #111c33;
-      --surface-alt: #172542;
-      --border: #24355a;
-      --text: #e2e8f0;
-      --muted: #94a3b8;
+      --bg: #0b1120;
+      --bg-glow: rgba(56, 189, 248, 0.06);
+      --surface: #111a2e;
+      --surface-alt: #16223b;
+      --surface-hover: rgba(56, 189, 248, 0.065);
+      --border: #233252;
+      --border-soft: rgba(148, 163, 184, 0.16);
+      --text: #e6edf7;
+      --muted: #93a4be;
       --accent: #38bdf8;
+      --accent-soft: rgba(56, 189, 248, 0.14);
       --green: #22c55e;
+      --green-soft: rgba(34, 197, 94, 0.14);
       --amber: #f59e0b;
-      --red: #ef4444;
-      --map-bg: #0b1220;
-      --svg-land: #1e293b;
-      --svg-stroke: #475569;
+      --amber-soft: rgba(245, 158, 11, 0.15);
+      --red: #f87171;
+      --red-soft: rgba(239, 68, 68, 0.16);
+      --purple: #c084fc;
+      --purple-soft: rgba(168, 85, 247, 0.16);
+      --map-bg: #0a1222;
+      --svg-land: #1c2942;
+      --svg-stroke: #475b7d;
+      --shadow-sm: 0 1px 2px rgba(2, 6, 23, 0.25);
+      --shadow-md: 0 10px 28px rgba(2, 6, 23, 0.35);
+      --radius: 14px;
+      --radius-sm: 9px;
+      --color-scheme: dark;
     }}
     [data-theme="light"] {{
-      --bg: #f1f5f9;
+      --bg: #f4f7fb;
+      --bg-glow: rgba(2, 132, 199, 0.06);
       --surface: #ffffff;
       --surface-alt: #f8fafc;
-      --border: #cbd5e1;
+      --surface-hover: rgba(2, 132, 199, 0.05);
+      --border: #dbe3ee;
+      --border-soft: rgba(15, 23, 42, 0.08);
       --text: #0f172a;
-      --muted: #475569;
+      --muted: #52627a;
       --accent: #0284c7;
-      --green: #16a34a;
-      --amber: #d97706;
-      --red: #dc2626;
-      --map-bg: #e2e8f0;
-      --svg-land: #e2e8f0;
-      --svg-stroke: #94a3b8;
+      --accent-soft: rgba(2, 132, 199, 0.1);
+      --green: #15803d;
+      --green-soft: rgba(22, 163, 74, 0.11);
+      --amber: #b45309;
+      --amber-soft: rgba(217, 119, 6, 0.12);
+      --red: #b91c1c;
+      --red-soft: rgba(220, 38, 38, 0.1);
+      --purple: #7e22ce;
+      --purple-soft: rgba(126, 34, 206, 0.1);
+      --map-bg: #e8eef6;
+      --svg-land: #dde6f2;
+      --svg-stroke: #8599b5;
+      --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05);
+      --shadow-md: 0 10px 28px rgba(15, 23, 42, 0.08);
+      --color-scheme: light;
     }}
-    * {{ box-sizing: border-box; }}
+    *, *::before, *::after {{ box-sizing: border-box; }}
+    html {{
+      -webkit-text-size-adjust: 100%;
+      color-scheme: var(--color-scheme);
+    }}
     body {{
       margin: 0;
-      font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-      background: var(--bg);
+      min-height: 100dvh;
+      font-family: Inter, ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background:
+        radial-gradient(1100px 420px at 50% -120px, var(--bg-glow), transparent 70%),
+        var(--bg);
       color: var(--text);
-      line-height: 1.45;
-      transition: background 0.15s ease, color 0.15s ease;
+      line-height: 1.48;
+      overflow-x: hidden;
+      transition: background-color 0.18s ease, color 0.18s ease;
     }}
-    .container {{ max-width: 1500px; margin: 0 auto; padding: 20px 22px 48px; }}
+    code {{
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.92em;
+      padding: 1px 5px;
+      border-radius: 5px;
+      background: var(--surface-alt);
+      border: 1px solid var(--border-soft);
+    }}
+    .container {{
+      width: 100%;
+      max-width: 1560px;
+      margin: 0 auto;
+      padding: max(16px, env(safe-area-inset-top)) max(18px, env(safe-area-inset-right)) max(48px, env(safe-area-inset-bottom)) max(18px, env(safe-area-inset-left));
+    }}
     header {{
-      display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
-      gap: 12px; margin-bottom: 18px;
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px 16px;
+      padding: 14px 18px;
+      margin-bottom: 16px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      box-shadow: var(--shadow-sm);
     }}
-    h1 {{ margin: 0; font-size: 22px; font-weight: 700; letter-spacing: -0.02em; }}
-    .subtitle {{ font-size: 13px; color: var(--muted); }}
+    .header-brand {{ min-width: 0; }}
+    .header-right {{
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+    }}
+    h1 {{
+      margin: 0;
+      font-size: clamp(18px, 2.2vw, 23px);
+      font-weight: 750;
+      letter-spacing: -0.025em;
+      line-height: 1.2;
+    }}
+    .subtitle {{ font-size: 12.5px; color: var(--muted); margin-top: 3px; }}
+    .meta-pill {{
+      display: inline-flex;
+      align-items: center;
+      padding: 5px 10px;
+      border-radius: 999px;
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      font-size: 12px;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+      max-width: 100%;
+    }}
     .kpi-grid {{
-      display: grid; grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
-      gap: 12px; margin-bottom: 18px;
+      display: grid;
+      grid-template-columns: repeat(9, minmax(0, 1fr));
+      gap: 10px;
+      margin-bottom: 16px;
+    }}
+    @media (max-width: 1380px) {{ .kpi-grid {{ grid-template-columns: repeat(5, minmax(0, 1fr)); }} }}
+    @media (max-width: 960px) {{ .kpi-grid {{ grid-template-columns: repeat(3, minmax(0, 1fr)); }} }}
+    @media (max-width: 520px) {{
+      .kpi-grid {{ grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }}
+      .kpi-grid .kpi-card:last-child {{ grid-column: 1 / -1; }}
     }}
     .kpi-card {{
-      background: var(--surface); border: 1px solid var(--border);
-      border-radius: 12px; padding: 14px 16px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 13px 14px;
+      box-shadow: var(--shadow-sm);
+      min-width: 0;
+      transition: border-color 0.15s ease, transform 0.15s ease;
     }}
+    .kpi-card:hover {{ border-color: rgba(56, 189, 248, 0.45); transform: translateY(-1px); }}
     .kpi-label {{
-      font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em;
-      color: var(--muted); margin-bottom: 6px;
+      font-size: 10.5px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.055em;
+      color: var(--muted);
+      margin-bottom: 6px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }}
-    .kpi-value {{ font-size: 22px; font-weight: 700; color: var(--text); }}
-    .kpi-value.small {{ font-size: 13.5px; font-weight: 600; padding-top: 6px; }}
+    .kpi-value {{
+      font-size: clamp(20px, 2vw, 24px);
+      font-weight: 750;
+      letter-spacing: -0.02em;
+      color: var(--text);
+      font-variant-numeric: tabular-nums;
+      line-height: 1.15;
+    }}
+    .kpi-value.small {{ font-size: 12.5px; font-weight: 600; padding-top: 5px; line-height: 1.3; }}
     .kpi-green {{ color: var(--green); }}
     .kpi-amber {{ color: var(--amber); }}
     .kpi-red {{ color: var(--red); }}
     .kpi-accent {{ color: var(--accent); }}
     .panel {{
-      background: var(--surface); border: 1px solid var(--border);
-      border-radius: 12px; padding: 14px 16px; margin-bottom: 16px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 15px 16px;
+      margin-bottom: 16px;
+      box-shadow: var(--shadow-sm);
+      min-width: 0;
     }}
     .filters-grid {{
-      display: grid; grid-template-columns: 1.8fr repeat(5, 1fr);
-      gap: 10px; align-items: end;
+      display: grid;
+      grid-template-columns: minmax(220px, 1.8fr) repeat(3, minmax(0, 1fr));
+      gap: 10px 12px;
+      align-items: end;
     }}
-    @media (max-width: 1180px) {{ .filters-grid {{ grid-template-columns: repeat(3, 1fr); }} }}
-    @media (max-width: 680px) {{ .filters-grid {{ grid-template-columns: 1fr; }} }}
-    label.field {{ display: flex; flex-direction: column; gap: 5px; font-size: 12px; color: var(--muted); }}
+    .filters-grid .date-pair {{
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+      gap: 8px;
+    }}
+    @media (max-width: 1080px) {{
+      .filters-grid {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }}
+    }}
+    @media (max-width: 600px) {{
+      .filters-grid {{ grid-template-columns: 1fr; }}
+    }}
+    label.field {{
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--muted);
+      min-width: 0;
+    }}
     input[type="text"], input[type="date"], select {{
-      background: var(--surface-alt); color: var(--text); border: 1px solid var(--border);
-      border-radius: 8px; padding: 8px 10px; font-size: 13px; outline: none;
+      width: 100%;
+      min-width: 0;
+      min-height: 36px;
+      background: var(--surface-alt);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: 7px 10px;
+      font-size: 13px;
+      font-family: inherit;
+      outline: none;
+      transition: border-color 0.14s ease, box-shadow 0.14s ease;
     }}
-    input:focus, select:focus {{ border-color: var(--accent); }}
+    input:focus, select:focus {{
+      border-color: var(--accent);
+      box-shadow: 0 0 0 3px var(--accent-soft);
+    }}
     .controls-row {{
-      display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
-      gap: 10px; margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border);
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px 12px;
+      margin-top: 12px;
+      padding-top: 12px;
+      border-top: 1px solid var(--border-soft);
     }}
-    .chips {{ display: flex; flex-wrap: wrap; gap: 6px; }}
+    .chips {{
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      min-width: 0;
+      flex: 1 1 320px;
+    }}
     .chip {{
-      background: var(--surface-alt); color: var(--muted); border: 1px solid var(--border);
-      border-radius: 999px; padding: 4px 10px; font-size: 12px; cursor: pointer;
+      background: var(--surface-alt);
+      color: var(--muted);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 5px 11px;
+      font-size: 11.5px;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: all 0.14s ease;
     }}
+    .chip:hover {{ border-color: var(--accent); color: var(--text); }}
     .chip.active {{
-      background: rgba(56, 189, 248, 0.16); color: var(--accent); border-color: var(--accent);
+      background: var(--accent-soft);
+      color: var(--accent);
+      border-color: var(--accent);
     }}
-    .actions {{ display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }}
+    .actions {{
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px 10px;
+    }}
     .toggle {{
-      display: inline-flex; align-items: center; gap: 6px; font-size: 12px;
-      color: var(--text); cursor: pointer; user-select: none;
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      font-size: 12.5px;
+      color: var(--text);
+      cursor: pointer;
+      user-select: none;
+      min-height: 34px;
     }}
-    button.btn {{
-      background: var(--surface-alt); color: var(--text); border: 1px solid var(--border);
-      border-radius: 8px; padding: 7px 12px; font-size: 12px; font-weight: 600; cursor: pointer;
+    .toggle input {{ width: 15px; height: 15px; accent-color: var(--accent); }}
+    button.btn, a.btn {{
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+      min-height: 34px;
+      background: var(--surface-alt);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: 6px 12px;
+      font-size: 12.5px;
+      font-weight: 600;
+      font-family: inherit;
+      cursor: pointer;
+      text-decoration: none;
+      white-space: nowrap;
+      transition: border-color 0.14s ease, color 0.14s ease, background-color 0.14s ease;
     }}
-    button.btn:hover {{ border-color: var(--accent); color: var(--accent); }}
-    button.btn-primary {{ background: #0284c7; border-color: #0284c7; color: #fff; }}
-    button.btn-primary:hover {{ background: #0369a1; color: #fff; }}
+    button.btn:hover:not(:disabled), a.btn:hover {{
+      border-color: var(--accent);
+      color: var(--accent);
+      text-decoration: none;
+    }}
+    button.btn:disabled {{ opacity: 0.45; cursor: not-allowed; }}
+    button.btn-primary {{
+      background: #0284c7;
+      border-color: #0284c7;
+      color: #fff;
+    }}
+    button.btn-primary:hover:not(:disabled) {{
+      background: #0369a1;
+      border-color: #0369a1;
+      color: #fff;
+    }}
+    .btn-sm {{
+      min-height: 28px;
+      padding: 3px 9px;
+      font-size: 11px;
+    }}
+    .btn-apply {{ color: var(--green); border-color: rgba(34, 197, 94, 0.45); }}
+    .btn-skip {{ color: var(--red); border-color: rgba(239, 68, 68, 0.42); }}
+    .add-company-details {{
+      margin-top: 12px;
+      border-top: 1px solid var(--border-soft);
+      padding-top: 12px;
+    }}
+    .add-company-details summary {{
+      cursor: pointer;
+      font-weight: 650;
+      font-size: 13px;
+      color: var(--text);
+      list-style: none;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }}
+    .add-company-details summary::before {{
+      content: "▸";
+      color: var(--accent);
+      transition: transform 0.15s ease;
+    }}
+    .add-company-details[open] summary::before {{ transform: rotate(90deg); }}
+    .add-grid {{
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(185px, 1fr));
+      gap: 9px;
+      margin-top: 12px;
+      align-items: center;
+    }}
     .map-header {{
-      display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
-      gap: 8px; margin-bottom: 10px; font-size: 13px;
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px 12px;
+      margin-bottom: 12px;
+      font-size: 13px;
+    }}
+    .map-title-group {{
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px 10px;
     }}
     #india-map {{
-      height: 380px; width: 100%; border-radius: 10px;
-      border: 1px solid var(--border); background: var(--map-bg);
+      height: clamp(280px, 44vw, 400px);
+      width: 100%;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: var(--map-bg);
     }}
     #svg-map-wrap {{
-      display: none; position: relative; min-height: 400px; width: 100%;
-      border-radius: 12px; border: 1px solid var(--border);
+      display: none;
+      position: relative;
+      width: 100%;
+      border-radius: 12px;
+      border: 1px solid var(--border);
       background: radial-gradient(circle at 32% 45%, rgba(56, 189, 248, 0.08), var(--map-bg) 68%);
-      padding: 14px; grid-template-columns: minmax(300px, 1.15fr) minmax(240px, 0.85fr);
-      gap: 16px; align-items: stretch;
+      padding: 12px;
+      grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr);
+      gap: 14px;
+      align-items: stretch;
     }}
     #svg-map-wrap.active {{ display: grid; }}
-    @media (max-width: 820px) {{ #svg-map-wrap.active {{ grid-template-columns: 1fr; }} }}
-    .svg-stage {{
-      display: flex; align-items: center; justify-content: center; position: relative;
-      background: rgba(15, 23, 42, 0.25); border-radius: 10px; border: 1px solid rgba(148,163,184,0.12);
-      padding: 8px;
+    @media (max-width: 880px) {{
+      #svg-map-wrap.active {{ grid-template-columns: 1fr; }}
     }}
-    [data-theme="light"] .svg-stage {{ background: rgba(255, 255, 255, 0.55); }}
-    #svg-india {{ width: 100%; max-width: 440px; height: 390px; display: block; }}
+    .svg-stage {{
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      position: relative;
+      background: rgba(15, 23, 42, 0.22);
+      border-radius: 10px;
+      border: 1px solid var(--border-soft);
+      padding: 8px;
+      min-width: 0;
+    }}
+    [data-theme="light"] .svg-stage {{ background: rgba(255, 255, 255, 0.65); }}
+    #svg-india {{
+      width: 100%;
+      max-width: 430px;
+      height: auto;
+      max-height: 400px;
+      display: block;
+    }}
     .map-sidebar {{
-      display: flex; flex-direction: column; gap: 10px; justify-content: space-between;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      justify-content: space-between;
+      min-width: 0;
     }}
     #svg-tooltip {{
-      background: var(--surface); border: 1px solid var(--border);
-      border-radius: 10px; padding: 12px 14px; font-size: 12.5px; color: var(--text);
-      min-height: 92px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+      font-size: 12.5px;
+      color: var(--text);
+      min-height: 86px;
     }}
     #city-ranking {{
-      background: var(--surface); border: 1px solid var(--border);
-      border-radius: 10px; padding: 12px 14px; flex: 1; overflow-y: auto; max-height: 290px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+      flex: 1;
+      overflow-y: auto;
+      max-height: 290px;
     }}
     .rank-row {{
-      display: flex; flex-direction: column; gap: 4px; padding: 6px 8px;
-      border-radius: 7px; cursor: pointer; transition: background 0.12s ease;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      padding: 6px 8px;
+      border-radius: 7px;
+      cursor: pointer;
+      transition: background 0.12s ease;
     }}
-    .rank-row:hover {{ background: rgba(56, 189, 248, 0.09); }}
-    .rank-row.active {{ background: rgba(56, 189, 248, 0.18); outline: 1px solid var(--accent); }}
-    .rank-top {{ display: flex; justify-content: space-between; font-size: 12px; gap: 8px; }}
+    .rank-row:hover {{ background: var(--surface-hover); }}
+    .rank-row.active {{ background: var(--accent-soft); outline: 1px solid var(--accent); }}
+    .rank-top {{
+      display: flex;
+      justify-content: space-between;
+      font-size: 12px;
+      gap: 8px;
+      font-variant-numeric: tabular-nums;
+    }}
     .rank-bar-bg {{ height: 5px; width: 100%; border-radius: 999px; background: rgba(148,163,184,0.18); overflow: hidden; }}
     .rank-bar-fill {{ height: 100%; border-radius: 999px; }}
     .dist-bar {{
-      display: flex; height: 10px; width: 100%; border-radius: 999px; overflow: hidden;
-      background: rgba(148,163,184,0.15); margin: 0 0 10px;
+      display: flex;
+      height: 11px;
+      width: 100%;
+      border-radius: 999px;
+      overflow: hidden;
+      background: rgba(148, 163, 184, 0.15);
+      margin: 0 0 10px;
     }}
     .dist-seg {{ height: 100%; cursor: pointer; transition: opacity 0.15s ease; }}
     .dist-seg:hover {{ opacity: 0.82; }}
-    .dist-legend {{ display: flex; flex-wrap: wrap; gap: 12px; font-size: 11.5px; color: var(--muted); }}
-    .tag-legacy {{ background: rgba(168,85,247,0.18); color: #c084fc; font-weight: 700; }}
-    .table-meta {{
-      display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
-      gap: 8px; margin-bottom: 10px; font-size: 13px; color: var(--muted);
+    .dist-legend {{
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px 14px;
+      font-size: 11.5px;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
     }}
-    .table-wrap {{ overflow-x: auto; border: 1px solid var(--border); border-radius: 10px; }}
+    .tag-legacy {{ background: var(--purple-soft); color: var(--purple); font-weight: 700; }}
+    .table-meta {{
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px 12px;
+      margin-bottom: 10px;
+      font-size: 13px;
+      color: var(--muted);
+    }}
+    .table-meta select {{ width: auto; min-width: 78px; }}
+    .table-wrap {{
+      width: 100%;
+      overflow-x: auto;
+      -webkit-overflow-scrolling: touch;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+    }}
     table {{ width: 100%; border-collapse: collapse; font-size: 12.5px; }}
     thead th {{
-      position: sticky; top: 0; background: var(--surface-alt); color: var(--muted);
-      text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--border);
-      white-space: nowrap; cursor: pointer; user-select: none;
+      position: sticky;
+      top: 0;
+      z-index: 1;
+      background: var(--surface-alt);
+      color: var(--muted);
+      text-align: left;
+      padding: 10px 11px;
+      border-bottom: 1px solid var(--border);
+      white-space: nowrap;
+      font-size: 11.5px;
+      font-weight: 650;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+      cursor: pointer;
+      user-select: none;
     }}
     thead th:hover {{ color: var(--text); }}
     tbody td {{
-      padding: 8px 10px; border-bottom: 1px solid rgba(100, 116, 139, 0.25);
-      vertical-align: top; max-width: 270px; word-break: break-word;
+      padding: 9px 11px;
+      border-bottom: 1px solid var(--border-soft);
+      vertical-align: top;
+      max-width: 280px;
+      overflow-wrap: break-word;
     }}
-    tbody tr:hover {{ background: rgba(56, 189, 248, 0.06); }}
+    tbody td[data-label="Role"] {{ min-width: 140px; }}
+    tbody td[data-label="Company"] {{ min-width: 165px; }}
+    tbody td[data-label="Contact"] {{ overflow-wrap: anywhere; min-width: 170px; }}
+    tbody td[data-label="Notes"] {{ min-width: 150px; }}
+    tbody tr:last-child td {{ border-bottom: none; }}
+    tbody tr:hover {{ background: var(--surface-hover); }}
     a {{ color: var(--accent); text-decoration: none; }}
     a:hover {{ text-decoration: underline; }}
     .badge {{
-      display: inline-block; padding: 2px 8px; border-radius: 999px;
-      font-size: 11px; font-weight: 600; white-space: nowrap;
+      display: inline-flex;
+      align-items: center;
+      padding: 2px 9px;
+      border-radius: 999px;
+      font-size: 10.5px;
+      font-weight: 700;
+      letter-spacing: 0.02em;
+      white-space: nowrap;
     }}
-    .st-APPLIED_EMAIL, .st-APPLIED_FORM, .st-APPLIED_LEGACY, .st-INTERVIEW {{ background: rgba(34,197,94,0.16); color: #22c55e; }}
-    .st-MANUAL_REVIEW, .st-NEEDS_CAPTCHA {{ background: rgba(245,158,11,0.16); color: #f59e0b; }}
-    .st-ERROR, .st-QA_REJECTED, .st-REJECTED {{ background: rgba(239,68,68,0.16); color: #ef4444; }}
-    .st-DISCOVERED, .st-QA_APPROVED {{ background: rgba(56,189,248,0.15); color: #38bdf8; }}
-    .st-SKIPPED {{ background: rgba(100,116,139,0.22); color: var(--muted); }}
+    .st-APPLIED_EMAIL, .st-APPLIED_FORM, .st-APPLIED_LEGACY, .st-INTERVIEW {{ background: var(--green-soft); color: var(--green); }}
+    .st-BOUNCED {{ background: var(--red-soft); color: var(--red); }}
+    .st-MANUAL_REVIEW, .st-NEEDS_CAPTCHA {{ background: var(--amber-soft); color: var(--amber); }}
+    .st-ERROR, .st-QA_REJECTED, .st-REJECTED {{ background: var(--red-soft); color: var(--red); }}
+    .st-DISCOVERED, .st-QA_APPROVED {{ background: var(--accent-soft); color: var(--accent); }}
+    .st-SKIPPED {{ background: rgba(100,116,139,0.2); color: var(--muted); }}
     .tag {{
-      display: inline-block; margin-top: 3px; margin-right: 4px; padding: 1px 6px;
-      border-radius: 4px; font-size: 10px; font-weight: 700; letter-spacing: 0.02em;
+      display: inline-block;
+      margin-top: 3px;
+      margin-right: 4px;
+      padding: 1px 6px;
+      border-radius: 4px;
+      font-size: 10px;
+      font-weight: 700;
+      letter-spacing: 0.02em;
     }}
-    .tag-bounced {{ background: rgba(239,68,68,0.22); color: #f87171; }}
-    .tag-placeholder {{ background: rgba(244,63,94,0.22); color: #fb7185; }}
-    .tag-generic {{ background: rgba(245,158,11,0.22); color: #fbbf24; }}
-    .tag-origin {{ background: rgba(148,163,184,0.18); color: var(--muted); font-weight: 600; }}
+    .tag-bounced {{ background: var(--red-soft); color: var(--red); }}
+    .tag-placeholder {{ background: rgba(244,63,94,0.18); color: #fb7185; }}
+    [data-theme="light"] .tag-placeholder {{ color: #be123c; }}
+    .tag-generic {{ background: var(--amber-soft); color: var(--amber); }}
+    .tag-origin {{ background: rgba(148,163,184,0.16); color: var(--muted); font-weight: 600; }}
+    .cell-actions {{ display: flex; flex-wrap: wrap; gap: 5px; }}
     .pager {{
-      display: flex; justify-content: space-between; align-items: center;
-      margin-top: 10px; font-size: 12px; color: var(--muted);
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      margin-top: 12px;
+      font-size: 12.5px;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
     }}
-    details.panel summary {{ cursor: pointer; font-weight: 600; font-size: 14px; list-style: none; }}
+    details.panel summary {{
+      cursor: pointer;
+      font-weight: 650;
+      font-size: 14px;
+      list-style: none;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }}
+    details.panel summary::-webkit-details-marker {{ display: none; }}
+    details.panel summary::after {{
+      content: "Expand";
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--muted);
+      padding: 2px 8px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--surface-alt);
+    }}
     details.panel[open] summary {{ margin-bottom: 12px; }}
+    details.panel[open] summary::after {{ content: "Hide"; color: var(--accent); border-color: var(--accent); }}
     .muted {{ color: var(--muted); }}
-    .legend {{ display: flex; flex-wrap: wrap; gap: 12px; font-size: 12px; color: var(--muted); }}
-    .dot {{ display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 4px; }}
+    .legend {{ display: flex; flex-wrap: wrap; gap: 8px 12px; font-size: 12px; color: var(--muted); align-items: center; }}
+    .dot {{ display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 5px; vertical-align: middle; }}
     /* Proof modal */
     .modal-backdrop {{
-      display: none; position: fixed; inset: 0; background: rgba(15, 23, 42, 0.82);
-      z-index: 9999; align-items: center; justify-content: center; padding: 24px;
+      display: none;
+      position: fixed;
+      inset: 0;
+      background: rgba(11, 17, 32, 0.84);
+      backdrop-filter: blur(4px);
+      z-index: 9999;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
     }}
     .modal-backdrop.open {{ display: flex; }}
     .modal-card {{
-      background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
-      max-width: 96vw; max-height: 92vh; overflow: auto; padding: 14px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      max-width: min(96vw, 1180px);
+      max-height: 92dvh;
+      overflow: auto;
+      padding: 14px;
+      box-shadow: var(--shadow-md);
     }}
     .modal-head {{
-      display: flex; justify-content: space-between; align-items: center; gap: 12px;
-      margin-bottom: 10px; font-size: 13px;
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 10px;
+      font-size: 13px;
     }}
-    .modal-card img {{ max-width: 90vw; max-height: 78vh; border-radius: 8px; display: block; }}
+    .modal-card img {{ max-width: 100%; max-height: 76dvh; border-radius: 8px; display: block; margin: 0 auto; }}
+    /* Mobile responsive layout & card view for main jobs table */
+    @media (max-width: 768px) {{
+      .container {{ padding: 10px 10px 36px; }}
+      header {{ padding: 12px 13px; }}
+      .header-right {{ width: 100%; justify-content: space-between; }}
+      .panel {{ padding: 12px 12px; border-radius: 12px; }}
+      .chips {{
+        flex-wrap: nowrap;
+        overflow-x: auto;
+        -webkit-overflow-scrolling: touch;
+        padding-bottom: 4px;
+        flex: 1 1 100%;
+      }}
+      .actions {{ width: 100%; justify-content: space-between; }}
+      .jobs-table-wrap {{ border: none; overflow: visible; }}
+      table.jobs-table,
+      table.jobs-table tbody,
+      table.jobs-table tr,
+      table.jobs-table td {{ display: block; width: 100%; }}
+      table.jobs-table thead {{ display: none; }}
+      table.jobs-table tbody tr {{
+        background: var(--surface-alt);
+        border: 1px solid var(--border);
+        border-radius: 12px;
+        padding: 10px 12px;
+        margin-bottom: 10px;
+      }}
+      table.jobs-table tbody tr:hover {{ background: var(--surface-alt); }}
+      table.jobs-table tbody td {{
+        display: flex;
+        justify-content: space-between;
+        align-items: flex-start;
+        gap: 12px;
+        padding: 5px 0;
+        border-bottom: 1px dashed var(--border-soft);
+        max-width: none;
+        text-align: right;
+        white-space: normal !important;
+      }}
+      table.jobs-table tbody td:last-child {{ border-bottom: none; padding-top: 8px; }}
+      table.jobs-table tbody td::before {{
+        content: attr(data-label);
+        font-size: 10.5px;
+        font-weight: 700;
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+        color: var(--muted);
+        text-align: left;
+        flex: 0 0 92px;
+        padding-top: 2px;
+      }}
+      table.jobs-table tbody td[data-label="Company"] {{
+        flex-direction: column;
+        align-items: flex-start;
+        text-align: left;
+        padding-top: 2px;
+      }}
+      table.jobs-table tbody td[data-label="Company"]::before {{ display: none; }}
+      table.jobs-table tbody td[data-label="Company"] > strong {{ font-size: 14px; }}
+      table.jobs-table tbody td[data-label="Contact"] .cell-contact {{
+        display: flex; flex-direction: column; align-items: flex-end; gap: 3px; min-width: 0; flex: 1;
+      }}
+      table.jobs-table tbody td[data-label="Contact"] .cell-contact br {{ display: none; }}
+      table.jobs-table tbody td[data-label="Contact"] .cell-contact a {{ word-break: break-all; }}
+      table.jobs-table tbody td[colspan] {{ display: block; text-align: center; }}
+      table.jobs-table tbody td[colspan]::before {{ display: none; }}
+      table.jobs-table tbody td .cell-actions {{ justify-content: flex-end; }}
+    }}
+    @media (max-width: 480px) {{
+      .actions button.btn {{ flex: 1 1 auto; }}
+      .meta-pill {{ font-size: 11px; }}
+      .map-header {{ font-size: 12.5px; }}
+      button.btn, a.btn, input[type="text"], input[type="date"], select {{ min-height: 38px; }}
+    }}
+    @media (prefers-reduced-motion: reduce) {{
+      *, *::before, *::after {{ transition: none !important; animation: none !important; }}
+    }}
   </style>
 </head>
 <body>
   <div class="container">
     <header>
-      <div>
+      <div class="header-brand">
         <h1>Auto-Apply Tracker Dashboard</h1>
         <div class="subtitle">Unified tracker: <code>state.db</code> + read-only legacy Excel/CSV/JSON/SQLite trackers</div>
       </div>
-      <div style="display:flex; align-items:center; gap:10px;">
-        <span class="subtitle" id="header-meta"></span>
+      <div class="header-right">
+        <span class="meta-pill" id="header-meta"></span>
         <button class="btn" id="btn-theme" type="button">Light Mode</button>
       </div>
     </header>
@@ -1119,7 +1663,7 @@ def _render_html(payload: dict[str, Any]) -> str:
             <option value="">All Cities</option>
           </select>
         </label>
-        <div style="display:grid; grid-template-columns:1fr 1fr; gap:6px;">
+        <div class="date-pair">
           <label class="field">
             From
             <input type="date" id="f-from" />
@@ -1142,13 +1686,37 @@ def _render_html(payload: dict[str, Any]) -> str:
           <button class="btn btn-primary" id="btn-export" type="button">Export Filtered CSV</button>
         </div>
       </div>
+
+      <details class="add-company-details">
+        <summary>Add / Mark Flutter Company Directly (saves to state.db)</summary>
+        <div class="add-grid">
+          <input type="text" id="add-company" placeholder="Company name *" />
+          <input type="text" id="add-url" placeholder="Website / Career URL (optional)" />
+          <input type="text" id="add-email" placeholder="HR Email (optional)" />
+          <select id="add-tier">
+            <option value="1">Tier 1 (Local: Ahd/Gnr/GIFT)</option>
+            <option value="2">Tier 2 (India / Remote)</option>
+          </select>
+          <select id="add-status">
+            <option value="APPLIED_FORM">Applied (Manual / Portal)</option>
+            <option value="APPLIED_EMAIL">Applied (Email)</option>
+            <option value="BOUNCED">Bounced</option>
+            <option value="MANUAL_REVIEW">Needs Manual Apply</option>
+            <option value="DISCOVERED">Queue (DISCOVERED)</option>
+            <option value="SKIPPED">Skipped (No Flutter)</option>
+          </select>
+          <input type="text" id="add-note" placeholder="Note (e.g. Flutter hai, applied on LinkedIn)" />
+          <button class="btn btn-primary" id="btn-add-job" type="button">Save Company</button>
+          <span id="add-job-msg" class="muted" style="font-size:12px;"></span>
+        </div>
+      </details>
     </section>
 
     <section class="panel">
       <div class="map-header">
-        <div style="display:flex; align-items:center; gap:10px;">
+        <div class="map-title-group">
           <strong>India Opportunities Map</strong>
-          <button class="btn" id="btn-map-mode" type="button" style="padding:3px 8px; font-size:11px;">Switch to Offline SVG</button>
+          <button class="btn btn-sm" id="btn-map-mode" type="button">Switch to Offline SVG</button>
         </div>
         <div class="legend">
           <span><span class="dot" style="background:#22c55e;"></span>Applied</span>
@@ -1229,8 +1797,8 @@ def _render_html(payload: dict[str, Any]) -> str:
           </select>
         </label>
       </div>
-      <div class="table-wrap">
-        <table>
+      <div class="table-wrap jobs-table-wrap">
+        <table class="jobs-table">
           <thead>
             <tr>
               <th data-sort="priority_tier">Tier</th>
@@ -1390,12 +1958,16 @@ def _render_html(payload: dict[str, Any]) -> str:
       function renderKPIs() {{
         const kpis = [
           {{ label: "Total Tracked", value: JOBS.length, cls: "kpi-accent" }},
-          {{ label: "Applied Email", value: countBy(JOBS, j => j.status === "APPLIED_EMAIL"), cls: "kpi-green" }},
+          {{ label: "Applied Email", value: countBy(JOBS, j => j.status === "APPLIED_EMAIL" && !j.is_bounced), cls: "kpi-green" }},
+    {{ label: "Verified Active", value: countBy(JOBS, j => j.verification_status === "VERIFIED_ACTIVE"), cls: "kpi-green" }},
+    {{ label: "High Match", value: countBy(JOBS, j => j.match_category === "HIGH_MATCH"), cls: "kpi-green" }},
+    {{ label: "India Remote", value: countBy(JOBS, j => j.india_remote_eligible === "YES"), cls: "kpi-accent" }},
+    {{ label: "Needs Review", value: countBy(JOBS, j => j.verification_status === "NEEDS_REVIEW" || j.verification_status === "UNVERIFIED"), cls: "kpi-amber" }},
           {{ label: "Applied Form", value: countBy(JOBS, j => j.status === "APPLIED_FORM"), cls: "kpi-green" }},
-          {{ label: "Applied Legacy (Excel)", value: countBy(JOBS, j => j.status === "APPLIED_LEGACY"), cls: "kpi-green" }},
+          {{ label: "Applied Legacy", value: countBy(JOBS, j => j.status === "APPLIED_LEGACY"), cls: "kpi-green" }},
           {{ label: "Manual Review", value: countBy(JOBS, j => j.status === "MANUAL_REVIEW"), cls: "kpi-amber" }},
           {{ label: "Needs CAPTCHA", value: countBy(JOBS, j => j.status === "NEEDS_CAPTCHA"), cls: "kpi-amber" }},
-          {{ label: "Bounced / Invalid", value: countBy(JOBS, j => j.is_bounced), cls: "kpi-red" }},
+          {{ label: "Bounced / Invalid", value: countBy(JOBS, j => j.is_bounced || j.status === "BOUNCED"), cls: "kpi-red" }},
           {{ label: "Discovered Queue", value: countBy(JOBS, j => j.status === "DISCOVERED"), cls: "" }},
           {{ label: "Last Updated IST", value: DATA.generated_at_ist || "—", cls: "small" }},
         ];
@@ -1470,7 +2042,7 @@ def _render_html(payload: dict[str, Any]) -> str:
           statusSel.appendChild(opt);
         }});
 
-        const chips = ["", "APPLIED_EMAIL", "APPLIED_FORM", "APPLIED_LEGACY", "INTERVIEW", "MANUAL_REVIEW", "NEEDS_CAPTCHA", "DISCOVERED", "SKIPPED", "ERROR"];
+        const chips = ["", "APPLIED_EMAIL", "APPLIED_FORM", "APPLIED_LEGACY", "BOUNCED", "INTERVIEW", "MANUAL_REVIEW", "NEEDS_CAPTCHA", "DISCOVERED", "SKIPPED", "ERROR"];
         const chipBox = document.getElementById("status-chips");
         chipBox.innerHTML = chips
           .map(st => `<button type="button" class="chip" data-chip="${{esc(st)}}">${{esc(st || "ALL")}}</button>`)
@@ -1539,7 +2111,7 @@ def _render_html(payload: dict[str, Any]) -> str:
       function groupColorAndStats(items) {{
         const applied = countBy(items, x => x.status.startsWith("APPLIED_") || x.status === "INTERVIEW");
         const manual = countBy(items, x => x.status === "MANUAL_REVIEW" || x.status === "NEEDS_CAPTCHA");
-        const bad = countBy(items, x => x.is_bounced || x.status === "ERROR" || x.status === "QA_REJECTED" || x.status === "REJECTED");
+        const bad = countBy(items, x => x.is_bounced || x.status === "BOUNCED" || x.status === "ERROR" || x.status === "QA_REJECTED" || x.status === "REJECTED");
         let color = "#38bdf8";
         if (applied > 0) color = "#22c55e";
         else if (manual > 0) color = "#f59e0b";
@@ -1716,7 +2288,7 @@ def _render_html(payload: dict[str, Any]) -> str:
           if (state.city && j.city !== state.city) return false;
           if (state.dateFrom && j.date_key && j.date_key < state.dateFrom) return false;
           if (state.dateTo && j.date_key && j.date_key > state.dateTo) return false;
-          if (state.hideBad && (j.is_bounced || j.status === "SKIPPED")) return false;
+          if (state.hideBad && (j.is_bounced || j.status === "BOUNCED" || j.status === "SKIPPED")) return false;
           if (q) {{
             const hay = `${{j.company}} ${{j.role}} ${{j.hr_email}} ${{j.url}} ${{j.city}} ${{j.platform}} ${{j.follow_up_due}} ${{j.reason}} ${{j.origin}}`.toLowerCase();
             if (!hay.includes(q)) return false;
@@ -1790,46 +2362,86 @@ def _render_html(payload: dict[str, Any]) -> str:
             contact.push(`<a href="${{esc(j.url)}}" target="_blank" rel="noopener noreferrer">${{esc(shortUrl)}}</a>`);
           }}
           const proofHtml = j.proof
-            ? `<button type="button" class="btn" data-proof="${{esc(j.proof)}}" data-title="${{esc((j.company || 'Job #' + j.id) + ' — Proof')}}" style="padding:3px 8px; font-size:11px;">View</button>`
+            ? `<button type="button" class="btn btn-sm" data-proof="${{esc(j.proof)}}" data-title="${{esc((j.company || 'Job #' + j.id) + ' — Proof')}}">View</button>`
             : "—";
-          const actionHtml = (j.origin === "state_db" && j.status !== "SKIPPED")
-            ? `<button type="button" class="btn" data-skip-id="${{j.id}}" title="Mark SKIPPED (no Flutter opening) in DB & dashboard" style="padding:3px 8px; font-size:11px; color:#ef4444; border-color:rgba(239,68,68,0.4);">No Flutter</button>`
-            : "—";
+          const isApplied = j.status === "APPLIED_EMAIL" || j.status === "APPLIED_FORM" || j.status === "APPLIED_LEGACY";
+          const actionBtns = (j.origin === "state_db")
+            ? [
+                !isApplied ? `<button type="button" class="btn btn-sm btn-apply" data-mark-applied="${{j.id}}" title="Mark manually applied in state.db">Applied</button>` : "",
+                j.status !== "SKIPPED" ? `<button type="button" class="btn btn-sm btn-skip" data-skip-id="${{j.id}}" title="Mark SKIPPED (no Flutter opening) in DB & dashboard">No Flutter</button>` : "",
+              ].filter(Boolean).join("")
+            : "";
+          const actionHtml = actionBtns ? `<div class="cell-actions">${{actionBtns}}</div>` : "—";
           const fu = j.follow_up_due || "";
           const fuDue = fu && /^\\d{{4}}-\\d{{2}}-\\d{{2}}$/.test(fu) && fu <= todayIso;
           const fuHtml = fu
-            ? `<span style="${{fuDue ? 'color:#ef4444; font-weight:600;' : ''}}">${{esc(fu)}}</span>`
+            ? `<span style="${{fuDue ? 'color:var(--red); font-weight:600;' : ''}}">${{esc(fu)}}</span>`
             : "—";
           return `
             <tr>
-              <td style="white-space:nowrap;"><strong>T${{j.priority_tier}}</strong></td>
-              <td style="white-space:nowrap;">${{esc(j.date_ist)}}</td>
-              <td style="white-space:nowrap;">${{fuHtml}}</td>
-              <td>
+              <td data-label="Tier" style="white-space:nowrap;"><strong>T${{j.priority_tier}}</strong></td>
+              <td data-label="Date" style="white-space:nowrap;">${{esc(j.date_ist)}}</td>
+              <td data-label="Follow-up" style="white-space:nowrap;">${{fuHtml}}</td>
+              <td data-label="Company">
                 <strong>${{esc(j.company || "—")}}</strong>
                 <div>
                   ${{j.origin.startsWith("legacy:") ? '<span class="tag tag-legacy">LEGACY</span>' : ""}}
                   <span class="tag tag-origin">${{esc(j.origin)}}</span>
                 </div>
               </td>
-              <td>${{esc(j.role || "—")}}</td>
-              <td style="white-space:nowrap;">${{esc(j.city)}}</td>
-              <td style="white-space:nowrap;">${{esc(j.platform || "—")}}</td>
-              <td>
-                <span class="badge st-${{esc(j.status)}}">${{esc(j.status)}}</span>
-                ${{j.is_bounced ? '<div><span class="tag tag-bounced">BOUNCED</span></div>' : ""}}
+              <td data-label="Role">${{esc(j.role || "—")}}</td>
+              <td data-label="City" style="white-space:nowrap;">${{esc(j.city)}}</td>
+              <td data-label="Platform" style="white-space:nowrap;">${{esc(j.platform || "—")}}</td>
+              <td data-label="Status">
+                <span>
+                  <span class="badge st-${{esc(j.status)}}">${{esc(j.status)}}</span>
+                  ${{j.is_bounced ? '<div><span class="tag tag-bounced">BOUNCED</span></div>' : ""}}
+                </span>
               </td>
-              <td>${{esc(j.method)}}</td>
-              <td>${{contact.join("<br/>") || "—"}}</td>
-              <td class="muted">${{esc(j.reason || "—")}}</td>
-              <td>${{proofHtml}}</td>
-              <td>${{actionHtml}}</td>
+              <td data-label="Method">${{esc(j.method)}}</td>
+              <td data-label="Contact"><div class="cell-contact">${{contact.join("<br/>") || "—"}}</div></td>
+              <td data-label="Notes" class="muted">${{esc(j.reason || "—")}}</td>
+              <td data-label="Proof">${{proofHtml}}</td>
+              <td data-label="Action">${{actionHtml}}</td>
             </tr>
           `;
         }}).join("");
 
         tbody.querySelectorAll("button[data-proof]").forEach(btn => {{
           btn.addEventListener("click", () => openProofModal(btn.dataset.proof, btn.dataset.title));
+        }});
+
+        tbody.querySelectorAll("button[data-mark-applied]").forEach(btn => {{
+          btn.addEventListener("click", async () => {{
+            const jobId = Number(btn.dataset.markApplied);
+            if (!window.location.protocol.startsWith("http")) {{
+              alert("To save changes to state.db and auto-update dashboard.html, run:\\npython serve_dashboard.py\\nand open http://127.0.0.1:8765/");
+              return;
+            }}
+            btn.disabled = true;
+            btn.textContent = "Saving…";
+            try {{
+              const resp = await fetch("/api/update_job", {{
+                method: "POST",
+                headers: {{ "Content-Type": "application/json" }},
+                body: JSON.stringify({{ id: jobId, status: "APPLIED_FORM", note: "Marked applied manually via dashboard" }}),
+              }});
+              const data = await resp.json();
+              if (!resp.ok || !data.ok) throw new Error(data.error || "Request failed");
+              const rec = JOBS.find(x => Number(x.id) === jobId && x.origin === "state_db");
+              if (rec) {{
+                rec.status = "APPLIED_FORM";
+                rec.reason = data.note;
+              }}
+              renderKPIs();
+              if (typeof renderStatusDist === "function") renderStatusDist();
+              render();
+            }} catch (err) {{
+              btn.disabled = false;
+              btn.textContent = "Applied";
+              alert("Failed to update state.db: " + err.message);
+            }}
+          }});
         }});
 
         tbody.querySelectorAll("button[data-skip-id]").forEach(btn => {{
@@ -1863,6 +2475,47 @@ def _render_html(payload: dict[str, Any]) -> str:
               alert("Failed to update state.db: " + err.message);
             }}
           }});
+        }});
+      }}
+
+      const addBtn = document.getElementById("btn-add-job");
+      if (addBtn) {{
+        addBtn.addEventListener("click", async () => {{
+          const msg = document.getElementById("add-job-msg");
+          if (!window.location.protocol.startsWith("http")) {{
+            alert("To add/save companies to state.db, run:\\npython serve_dashboard.py\\nand open http://127.0.0.1:8765/");
+            return;
+          }}
+          const company = (document.getElementById("add-company").value || "").trim();
+          const url = (document.getElementById("add-url").value || "").trim();
+          const hr_email = (document.getElementById("add-email").value || "").trim();
+          const priority_tier = Number(document.getElementById("add-tier").value || 1);
+          const status = document.getElementById("add-status").value || "APPLIED_FORM";
+          const note = (document.getElementById("add-note").value || "").trim();
+          if (!company) {{
+            msg.textContent = "Company name required!";
+            msg.style.color = "#ef4444";
+            return;
+          }}
+          addBtn.disabled = true;
+          msg.textContent = "Saving…";
+          msg.style.color = "";
+          try {{
+            const resp = await fetch("/api/add_job", {{
+              method: "POST",
+              headers: {{ "Content-Type": "application/json" }},
+              body: JSON.stringify({{ company, url, hr_email, priority_tier, status, note }}),
+            }});
+            const data = await resp.json();
+            if (!resp.ok || !data.ok) throw new Error(data.error || "Request failed");
+            msg.textContent = `Saved #${{data.id}} (${{data.status}})! Reloading…`;
+            msg.style.color = "#22c55e";
+            setTimeout(() => window.location.reload(), 600);
+          }} catch (err) {{
+            addBtn.disabled = false;
+            msg.textContent = "Error: " + err.message;
+            msg.style.color = "#ef4444";
+          }}
         }});
       }}
 
@@ -1996,6 +2649,226 @@ def _render_html(payload: dict[str, Any]) -> str:
       initMap();
       renderStaticTables();
       render();
+    }})();
+  </script>
+
+  <section id="p46-section" style="max-width:1440px;margin:24px auto 48px;padding:0 20px;">
+    <div style="background:var(--surface);border:1px solid var(--border);border-radius:14px;padding:20px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;margin-bottom:14px;">
+        <h2 style="margin:0;font-size:18px;">Phase 4.6 — Discovery, Verification &amp; Company Registry</h2>
+        <div style="display:flex;gap:8px;">
+          <button type="button" id="p46-tab-jobs" class="btn btn-primary">Discovery Jobs</button>
+          <button type="button" id="p46-tab-companies" class="btn">Company Registry</button>
+        </div>
+      </div>
+      <div id="p46-cov-kpis" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-bottom:16px;"></div>
+
+      <div id="p46-jobs-panel">
+        <div style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:12px;">
+          <input type="text" id="f-p46-search" placeholder="Search company / title / location..." style="min-width:220px;" />
+          <select id="f-p46-size">
+            <option value="">All Sizes</option>
+            <option value="MNC_ENTERPRISE">MNC / Enterprise</option>
+            <option value="LARGE">Large</option>
+            <option value="MEDIUM">Medium</option>
+            <option value="SMALL">Small</option>
+            <option value="STARTUP">Startup</option>
+            <option value="UNKNOWN">Unknown</option>
+          </select>
+          <select id="f-p46-ats">
+            <option value="">All ATS</option>
+            <option value="greenhouse">Greenhouse</option>
+            <option value="lever">Lever</option>
+            <option value="ashby">Ashby</option>
+            <option value="smartrecruiters">SmartRecruiters</option>
+            <option value="workday">Workday</option>
+            <option value="oracle">Oracle</option>
+          </select>
+          <select id="f-p46-remote">
+            <option value="">India Remote: All</option>
+            <option value="YES">Eligible (YES)</option>
+            <option value="NO">Not Eligible (NO)</option>
+            <option value="UNKNOWN">Unknown</option>
+          </select>
+          <select id="f-p46-exp">
+            <option value="">All Experience</option>
+            <option value="FRESHER">Fresher</option>
+            <option value="ENTRY_LEVEL">Entry Level</option>
+            <option value="JUNIOR">Junior</option>
+            <option value="INTERNSHIP">Internship</option>
+            <option value="0_1_YEARS">0-1 yrs</option>
+            <option value="0_2_YEARS">0-2 yrs</option>
+            <option value="1_2_YEARS">1-2 yrs</option>
+            <option value="2_PLUS_YEARS">2+ yrs</option>
+            <option value="SENIOR">Senior</option>
+            <option value="UNKNOWN">Unknown</option>
+          </select>
+          <select id="f-p46-match">
+            <option value="">All Match Categories</option>
+            <option value="HIGH_MATCH">HIGH_MATCH</option>
+            <option value="GOOD_MATCH">GOOD_MATCH</option>
+            <option value="POSSIBLE_MATCH">POSSIBLE_MATCH</option>
+            <option value="NEEDS_MANUAL_REVIEW">NEEDS_MANUAL_REVIEW</option>
+            <option value="NOT_RELEVANT">NOT_RELEVANT</option>
+          </select>
+          <select id="f-p46-vstatus">
+            <option value="">All Verification</option>
+            <option value="VERIFIED_ACTIVE">VERIFIED_ACTIVE</option>
+            <option value="VERIFIED_CLOSED">VERIFIED_CLOSED</option>
+            <option value="NEEDS_REVIEW">NEEDS_REVIEW</option>
+            <option value="UNVERIFIED">UNVERIFIED</option>
+            <option value="INVALID_LISTING">INVALID_LISTING</option>
+            <option value="DUPLICATE">DUPLICATE</option>
+          </select>
+        </div>
+        <div style="overflow-x:auto;">
+          <table class="jobs-table" style="width:100%;">
+            <thead>
+              <tr>
+                <th>Company</th>
+                <th>Role</th>
+                <th>Location / Remote</th>
+                <th>ATS</th>
+                <th>Exp</th>
+                <th>Verification</th>
+                <th>Match</th>
+                <th>Details</th>
+              </tr>
+            </thead>
+            <tbody id="p46-jobs-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div id="p46-companies-panel" style="display:none;">
+        <div style="overflow-x:auto;">
+          <table class="jobs-table" style="width:100%;">
+            <thead>
+              <tr>
+                <th>Company</th>
+                <th>Website</th>
+                <th>Career Page</th>
+                <th>ATS / Slug</th>
+                <th>Size</th>
+                <th>Verification</th>
+                <th>Active Jobs</th>
+                <th>Last Checked</th>
+              </tr>
+            </thead>
+            <tbody id="p46-companies-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <div id="p46-detail-modal" style="display:none;position:fixed;inset:0;background:rgba(2,6,23,0.72);z-index:9999;align-items:center;justify-content:center;padding:20px;">
+    <div style="background:var(--surface);border:1px solid var(--border);border-radius:14px;max-width:780px;width:100%;max-height:85vh;overflow:auto;padding:22px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
+        <h3 id="p46-modal-title" style="margin:0;">Vacancy Details</h3>
+        <button type="button" id="p46-modal-close" class="btn">Close</button>
+      </div>
+      <div id="p46-modal-body" style="font-size:13px;line-height:1.55;"></div>
+    </div>
+  </div>
+
+  <script>
+    (() => {{
+      const P46_DATA = {safe_json};
+      const esc46 = (v) => String(v ?? "").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
+      const cov = P46_DATA.coverage_stats || {{}};
+      const companies = P46_DATA.companies || [];
+      const jobs = P46_DATA.jobs || [];
+
+      const kpiWrap = document.getElementById("p46-cov-kpis");
+      if (kpiWrap) {{
+        const cards = [
+          ["Registered Companies", cov.total_companies ?? companies.length],
+          ["Verified Companies", cov.verified_companies ?? 0],
+          ["Companies Review", cov.review_companies ?? 0],
+          ["Scanned OK", cov.scanned_companies ?? 0],
+          ["Failed Probes", cov.failed_companies ?? 0],
+          ["Last Scan", (cov.last_successful_scan || "—").slice(0,16)],
+        ];
+        kpiWrap.innerHTML = cards.map(([l, v]) => `<div style="background:var(--surface-alt);border:1px solid var(--border);border-radius:10px;padding:10px 12px;"><div class="muted" style="font-size:11px;">${{esc46(l)}}</div><div style="font-size:18px;font-weight:700;margin-top:2px;">${{esc46(v)}}</div></div>`).join("");
+      }}
+
+      const btnJobs = document.getElementById("p46-tab-jobs");
+      const btnComps = document.getElementById("p46-tab-companies");
+      const pnlJobs = document.getElementById("p46-jobs-panel");
+      const pnlComps = document.getElementById("p46-companies-panel");
+      btnJobs.addEventListener("click", () => {{ pnlJobs.style.display = "block"; pnlComps.style.display = "none"; btnJobs.classList.add("btn-primary"); btnComps.classList.remove("btn-primary"); }});
+      btnComps.addEventListener("click", () => {{ pnlJobs.style.display = "none"; pnlComps.style.display = "block"; btnComps.classList.add("btn-primary"); btnJobs.classList.remove("btn-primary"); }});
+
+      const compBody = document.getElementById("p46-companies-tbody");
+      compBody.innerHTML = companies.slice(0, 400).map(c => `<tr>
+        <td><strong>${{esc46(c.name || c.company_domain)}}</strong><div class="muted" style="font-size:11px;">${{esc46(c.company_domain)}}</div></td>
+        <td>${{c.official_url ? `<a href="${{esc46(c.official_url)}}" target="_blank" rel="noopener">Site</a>` : "—"}}</td>
+        <td>${{c.career_url ? `<a href="${{esc46(c.career_url)}}" target="_blank" rel="noopener">Careers</a>` : "—"}}</td>
+        <td>${{esc46(c.ats_provider || "—")}}${{c.ats_slug ? ` / ${{esc46(c.ats_slug)}}` : ""}}</td>
+        <td>${{esc46(c.company_size || "UNKNOWN")}}</td>
+        <td><span class="tag">${{esc46(c.verification_status || "UNVERIFIED")}}</span><div class="muted" style="font-size:11px;">${{esc46(c.verification_reason || "")}}</div></td>
+        <td>${{esc46(c.active_jobs_count || 0)}}</td>
+        <td style="font-size:11px;">${{esc46((c.last_checked_at || "").slice(0,16))}}</td>
+      </tr>`).join("") || `<tr><td colspan="8" class="muted">No companies registered yet.</td></tr>`;
+
+      const filterIds = ["f-p46-search", "f-p46-size", "f-p46-ats", "f-p46-remote", "f-p46-exp", "f-p46-match", "f-p46-vstatus"];
+      const renderP46Jobs = () => {{
+        const q = (document.getElementById("f-p46-search").value || "").toLowerCase();
+        const sz = document.getElementById("f-p46-size").value;
+        const ats = document.getElementById("f-p46-ats").value;
+        const rem = document.getElementById("f-p46-remote").value;
+        const exp = document.getElementById("f-p46-exp").value;
+        const mc = document.getElementById("f-p46-match").value;
+        const vs = document.getElementById("f-p46-vstatus").value;
+        const list = jobs.filter(j => {{
+          if (sz && (j.company_size || "UNKNOWN") !== sz) return false;
+          if (ats && (j.ats_provider || "") !== ats) return false;
+          if (rem && (j.india_remote_eligible || "UNKNOWN") !== rem) return false;
+          if (exp && (j.experience_req || "UNKNOWN") !== exp) return false;
+          if (mc && (j.match_category || "") !== mc) return false;
+          if (vs && (j.verification_status || "") !== vs) return false;
+          if (q && !`${{j.company}} ${{j.role}} ${{j.job_location}} ${{j.city}}`.toLowerCase().includes(q)) return false;
+          return true;
+        }}).slice(0, 150);
+        const tbody = document.getElementById("p46-jobs-tbody");
+        tbody.innerHTML = list.map(j => `<tr>
+          <td>${{esc46(j.company || "—")}}</td>
+          <td>${{esc46(j.role || "—")}}</td>
+          <td>${{esc46(j.job_location || j.city || "—")}} <span class="muted" style="font-size:11px;">(Remote: ${{esc46(j.india_remote_eligible || "UNKNOWN")}})</span></td>
+          <td>${{esc46(j.ats_provider || "—")}}</td>
+          <td>${{esc46(j.experience_req || "UNKNOWN")}}</td>
+          <td>${{esc46(j.verification_status || "—")}}</td>
+          <td>${{esc46(j.match_category || "—")}} ${{j.match_score != null ? `(${{j.match_score}})` : ""}}</td>
+          <td><button type="button" class="btn p46-open-detail" data-id="${{j.id}}">View Details</button></td>
+        </tr>`).join("") || `<tr><td colspan="8" class="muted">No matching jobs.</td></tr>`;
+        tbody.querySelectorAll(".p46-open-detail").forEach(btn => btn.addEventListener("click", () => {{
+          const item = jobs.find(x => String(x.id) === btn.dataset.id);
+          if (!item) return;
+          document.getElementById("p46-modal-title").textContent = `${{item.company || "Unknown"}} — ${{item.role || "Vacancy"}}`;
+          const links = [
+            item.official_company_url ? `<a href="${{esc46(item.official_company_url)}}" target="_blank" rel="noopener">Official Site</a>` : "",
+            item.career_page_url ? `<a href="${{esc46(item.career_page_url)}}" target="_blank" rel="noopener">Career Page</a>` : "",
+            item.official_listing_url ? `<a href="${{esc46(item.official_listing_url)}}" target="_blank" rel="noopener">Official Listing</a>` : "",
+            (item.application_url || item.url) ? `<a href="${{esc46(item.application_url || item.url)}}" target="_blank" rel="noopener">View Source URL</a>` : "",
+          ].filter(Boolean).join(" | ");
+          document.getElementById("p46-modal-body").innerHTML = `
+            <p><strong>Location:</strong> ${{esc46(item.job_location || item.city || "—")}} | <strong>India Remote:</strong> ${{esc46(item.india_remote_eligible || "UNKNOWN")}} | <strong>Experience:</strong> ${{esc46(item.experience_req || "UNKNOWN")}}</p>
+            <p><strong>Verification:</strong> ${{esc46(item.verification_status || "—")}} — ${{esc46(item.verification_reason || "")}}</p>
+            <p><strong>Match:</strong> ${{esc46(item.match_category || "—")}} (${{esc46(item.match_score ?? "—")}}) — ${{esc46(item.match_explanation || "")}}</p>
+            <p><strong>Links (read-only):</strong> ${{links || "—"}}</p>
+            <p><strong>Discovery Sources:</strong> ${{esc46((item.discovery_sources || []).join("; ") || item.source || "—")}}</p>
+            <p><strong>Last Checked:</strong> ${{esc46(item.last_checked_at || item.date_ist || "—")}}</p>
+            <hr style="border-color:var(--border);" />
+            <pre style="white-space:pre-wrap;font-family:inherit;font-size:12px;">${{esc46(item.jd_text || "No full job description stored yet.")}}</pre>
+          `;
+          document.getElementById("p46-detail-modal").style.display = "flex";
+        }}));
+      }};
+      filterIds.forEach(id => document.getElementById(id).addEventListener("input", renderP46Jobs));
+      filterIds.forEach(id => document.getElementById(id).addEventListener("change", renderP46Jobs));
+      document.getElementById("p46-modal-close").addEventListener("click", () => {{ document.getElementById("p46-detail-modal").style.display = "none"; }});
+      renderP46Jobs();
     }})();
   </script>
 </body>

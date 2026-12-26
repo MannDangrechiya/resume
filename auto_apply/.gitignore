@@ -1,0 +1,39 @@
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Python virtual environments & bytecode
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# SQLite databases, WAL/SHM journals, and backups
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.db.bak*
+
+# Persistent browser & WhatsApp profiles (contain login cookies/sessions)
+browser_profile/
+browser_profile_status.json
+wa_profile/
+
+# Logs, temp files, locks
+*.log
+*.tmp
+*.lock
+
+# Test & coverage artifacts
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Local exports, generated reports & screenshots (contain personal data)
+exports/
+proofs/
+reports/

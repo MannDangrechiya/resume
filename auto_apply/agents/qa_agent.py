@@ -11,8 +11,15 @@ from google.genai import types
 from pydantic import BaseModel, Field
 
 from config import Settings
-from db import get_conn, is_blocked_email_domain, is_domain_in_cooldown, is_email_invalid
+from db import get_conn, is_domain_in_cooldown, update_job
 from discover import is_non_application_url
+from email_verifier import (
+    CLASS_BOUNCED,
+    CLASS_INVALID,
+    CLASS_PUBLISHED_GENERIC,
+    CLASS_VERIFIED_RECRUITING,
+    verify_email,
+)
 from tailor import TailoredApplication, call_gemini_with_retry
 
 PLACEHOLDER_PATTERNS = [
@@ -108,19 +115,30 @@ class QAAgent:
     def _check_hr_email(self, hr_email: str, url: str = "") -> tuple[list[str], bool]:
         if not hr_email:
             return [], False
-        email = hr_email.strip().lower()
-        if not EMAIL_RE.match(email):
-            return [f"Malformed HR email: {hr_email}"], False
-        if is_blocked_email_domain(email):
-            return [f"Blocked placeholder/example HR email domain: {hr_email}"], False
         has_direct_form = url.strip().startswith(("http://", "https://")) and is_non_application_url(url) is None
-        if email.startswith(HARD_BLOCKED_EMAIL_PREFIXES):
-            if not has_direct_form:
-                return [f"Blocked no-reply HR email: {hr_email}"], False
-        if is_manual_review_email(email):
-            if not has_direct_form:
-                return [f"Generic role mailbox routed to MANUAL_REVIEW: {hr_email}"], True
-        return [], False
+        res = verify_email(
+            hr_email,
+            source_url=url or "",
+            evidence="direct_form_page" if has_direct_form else ("curated_verified" if not url else ""),
+            db_path=self.settings.db_path,
+            check_mx=True,
+        )
+        if res.classification == CLASS_VERIFIED_RECRUITING and res.send_allowed:
+            return [], False
+        if res.classification == CLASS_BOUNCED:
+            return [f"Invalid/bounced HR email routed to MANUAL_REVIEW: {res.email} ({res.error})"], True
+        if res.classification == CLASS_PUBLISHED_GENERIC:
+            if has_direct_form:
+                return [], False
+            return [f"Generic role mailbox ({res.classification}) routed to MANUAL_REVIEW: {res.email}"], True
+        if res.classification == CLASS_INVALID:
+            if has_direct_form and res.mx_status == "SKIPPED" and "local-part" in res.error:
+                return [], False
+            return [f"Invalid HR email ({res.classification}, mx={res.mx_status}): {res.email} - {res.error}"], False
+        # UNVERIFIED (including temporary DNS failures, timeouts, SERVFAIL, unknown local-part)
+        if has_direct_form:
+            return [], False
+        return [f"Unverified HR email ({res.classification}, mx={res.mx_status}) routed to MANUAL_REVIEW: {res.email} - {res.error}"], True
 
     def _gemini_factuality_audit(self, resume_text: str, draft: TailoredApplication) -> list[str]:
         if not self.settings.gemini_api_key:
@@ -176,9 +194,6 @@ EMAIL BODY:
         # 2. Duplicate, invalid/bounced & 30-day per-domain/company cooldown check
         if self._is_duplicate_applied(url, company):
             errors.append(f"Duplicate application: {company or url} already marked applied.")
-        if hr_email and is_email_invalid(self.settings.db_path, hr_email):
-            errors.append(f"Invalid/bounced HR email routed to MANUAL_REVIEW: {hr_email}")
-            route_manual_review = True
         if hr_email and is_domain_in_cooldown(self.settings.db_path, hr_email=hr_email, company=company, days=30):
             errors.append(f"30-day domain/company send cooldown active for {hr_email or company}")
             route_manual_review = True

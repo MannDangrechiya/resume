@@ -4,24 +4,45 @@ import argparse
 import logging
 
 from agents import ManagerAgent
-from config import get_settings
+from config import BASE_DIR, get_settings
+from run_lock import LockAlreadyHeldError, single_instance_lock
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
+logger = logging.getLogger(__name__)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Daily multi-agent job discovery & application pipeline.")
     parser.add_argument("--dry-run", action="store_true", help="Run full pipeline without sending emails or submitting forms.")
     parser.add_argument("--discover-only", action="store_true", help="Only discover and store new jobs.")
+    parser.add_argument(
+        "--mode",
+        choices=["discover-only", "prepare", "sync-gmail", "full"],
+        default="full",
+        help="Safe operational mode (default: full; approval gate remains enforced).",
+    )
     parser.add_argument("--limit", type=int, default=None, help="Override max applications for this run.")
     args = parser.parse_args()
 
-    settings = get_settings()
-    manager = ManagerAgent(settings)
-    manager.run(dry_run=args.dry_run, discover_only=args.discover_only, limit=args.limit)
+    lock_path = BASE_DIR / ".auto_apply.lock"
+    try:
+        with single_instance_lock(lock_path):
+            settings = get_settings()
+            if args.mode == "sync-gmail":
+                import sync_gmail_applications
+
+                sync_gmail_applications.main()
+                return
+            discover_only = args.discover_only or args.mode == "discover-only"
+            dry_run = args.dry_run or args.mode == "prepare"
+            manager = ManagerAgent(settings)
+            manager.run(dry_run=dry_run, discover_only=discover_only, limit=args.limit)
+    except LockAlreadyHeldError as exc:
+        logger.warning("%s", exc)
+        raise SystemExit(2)
 
 
 if __name__ == "__main__":

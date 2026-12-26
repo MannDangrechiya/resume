@@ -8,6 +8,7 @@ import random
 import re
 import smtplib
 import time
+from datetime import datetime, timedelta
 from email import encoders
 from email.message import EmailMessage
 from email.mime.base import MIMEBase
@@ -16,12 +17,19 @@ from email.mime.text import MIMEText
 from pathlib import Path
 
 from config import Settings
-from db import get_conn, is_blocked_email_domain, is_domain_in_cooldown, is_email_invalid, mark_email_invalid, update_job
+from db import get_conn, is_domain_in_cooldown, mark_email_invalid, update_job
+from email_verifier import CLASS_VERIFIED_RECRUITING, verify_email
 
 logger = logging.getLogger(__name__)
 
 BOUNCE_MARKER_RE = re.compile(
-    r"(mail delivery subsystem|mailer-daemon|550\s+5\.1\.1|550-5\.1\.1|user unknown|address not found|does not exist)",
+    r"(mail delivery subsystem|mailer-daemon|postmaster|delivery status notification|"
+    r"undeliverable|550[\s-]+\d\.\d\.\d|554[\s-]+\d\.\d\.\d|550\s+no\s+such\s+user|"
+    r"user unknown|address not found|does not exist|nxdomain|servfail)",
+    re.IGNORECASE,
+)
+DSN_RECIPIENT_RE = re.compile(
+    r"(?:Final-Recipient|Original-Recipient)\s*:\s*(?:rfc822\s*;\s*)?([^\s;<>]+@[^\s;<>]+)",
     re.IGNORECASE,
 )
 EMAIL_IN_TEXT_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
@@ -90,15 +98,24 @@ def send_cold_email(
     to_email: str,
     subject: str,
     body: str,
+    source_url: str = "",
+    evidence: str = "",
+    check_mx: bool = True,
     dry_run: bool = False,
 ) -> bool:
-    target_email = (to_email or "").strip()
-    if not target_email or "@" not in target_email:
-        raise ValueError(f"Invalid recipient email: {to_email}")
-    if is_blocked_email_domain(target_email):
-        raise RuntimeError(f"BLOCKED_PLACEHOLDER_DOMAIN: Refusing to email placeholder domain {target_email}")
-    if is_email_invalid(settings.db_path, target_email):
-        raise RuntimeError(f"ERR_INVALID_EMAIL: Recipient {target_email} is marked invalid/bounced")
+    verification = verify_email(
+        to_email,
+        source_url=source_url,
+        evidence=evidence,
+        db_path=settings.db_path,
+        check_mx=check_mx,
+    )
+    if verification.classification != CLASS_VERIFIED_RECRUITING or not verification.send_allowed:
+        raise RuntimeError(
+            f"ERR_EMAIL_VERIFICATION_BLOCKED ({verification.classification}, mx={verification.mx_status}): "
+            f"{verification.error or verification.email}"
+        )
+    target_email = verification.email
     if is_domain_in_cooldown(settings.db_path, hr_email=target_email, days=30):
         raise RuntimeError(f"ERR_COOLDOWN: 30-day send cooldown active for {target_email}")
 
@@ -183,28 +200,87 @@ def send_summary_email(
     return True
 
 
-def check_bounces(settings: Settings, max_messages: int = 25) -> list[dict[str, str]]:
-    """Read-only IMAP check for bounce notifications matching prior APPLIED_EMAIL recipients."""
+def _extract_bounce_recipients(parsed: email.message.Message) -> tuple[str, list[str]]:
+    """Extract (blob_text, failed_recipients) from a parsed bounce/DSN email."""
+    subj = str(parsed.get("Subject", ""))
+    frm = str(parsed.get("From", ""))
+    parts: list[str] = [subj, frm]
+    dsn_recipients: list[str] = []
+
+    for part in parsed.walk():
+        ctype = part.get_content_type()
+        if ctype in ("text/plain", "message/delivery-status", "text/rfc822-headers"):
+            payload = part.get_payload(decode=True)
+            decoded = ""
+            if payload:
+                decoded = payload.decode("utf-8", errors="ignore")
+            else:
+                # message/delivery-status may contain sub-messages
+                raw_payload = part.get_payload()
+                if isinstance(raw_payload, list):
+                    decoded = "\n".join(str(p) for p in raw_payload)
+                elif isinstance(raw_payload, str):
+                    decoded = raw_payload
+            if decoded:
+                parts.append(decoded)
+                if ctype == "message/delivery-status":
+                    dsn_recipients.extend(m.strip().lower() for m in DSN_RECIPIENT_RE.findall(decoded))
+
+    blob = "\n".join(parts)
+    if not dsn_recipients:
+        dsn_recipients.extend(m.strip().lower() for m in DSN_RECIPIENT_RE.findall(blob))
+    candidates = dsn_recipients if dsn_recipients else [m.strip().lower() for m in EMAIL_IN_TEXT_RE.findall(blob)]
+    deduped = list(dict.fromkeys(candidates))
+    return blob, deduped
+
+
+def check_bounces(
+    settings: Settings,
+    *,
+    days: int = 30,
+    max_messages: int = 200,
+) -> list[dict[str, str]]:
+    """Read-only server-side IMAP check for DSN/bounce notifications matching APPLIED_EMAIL/BOUNCED jobs."""
     if not settings.gmail_address or not settings.gmail_app_password or not settings.db_path.exists():
         return []
 
     with get_conn(settings.db_path) as conn:
         sent_rows = conn.execute(
-            "SELECT id, hr_email FROM jobs WHERE status = 'APPLIED_EMAIL' AND hr_email != ''"
+            "SELECT id, hr_email, status FROM jobs WHERE status IN ('APPLIED_EMAIL', 'BOUNCED') AND hr_email != ''"
         ).fetchall()
-    sent_map = {r["hr_email"].strip().lower(): int(r["id"]) for r in sent_rows}
+    sent_map: dict[str, list[tuple[int, str]]] = {}
+    for r in sent_rows:
+        key = r["hr_email"].strip().lower()
+        sent_map.setdefault(key, []).append((int(r["id"]), str(r["status"])))
     if not sent_map:
         return []
 
+    since_date = (datetime.now() - timedelta(days=max(1, days))).strftime("%d-%b-%Y")
+    search_queries = [
+        ("SINCE", since_date, "FROM", "mailer-daemon"),
+        ("SINCE", since_date, "FROM", "postmaster"),
+        ("SINCE", since_date, "SUBJECT", "Delivery Status"),
+        ("SINCE", since_date, "SUBJECT", "Undeliverable"),
+        ("SINCE", since_date, "SUBJECT", "Mail Delivery"),
+    ]
+
     bounces: list[dict[str, str]] = []
+    seen_bounce_ids: set[int] = set()
     try:
-        with imaplib.IMAP4_SSL("imap.gmail.com", 993, timeout=20) as imap:
+        with imaplib.IMAP4_SSL("imap.gmail.com", 993, timeout=25) as imap:
             imap.login(settings.gmail_address, settings.gmail_app_password)
             imap.select("INBOX", readonly=True)
-            status, data = imap.search(None, "ALL")
-            if status != "OK" or not data or not data[0]:
+
+            matched_ids: set[bytes] = set()
+            for criteria in search_queries:
+                st, data = imap.search(None, *criteria)
+                if st == "OK" and data and data[0]:
+                    matched_ids.update(data[0].split())
+
+            if not matched_ids:
                 return []
-            msg_ids = data[0].split()[-max_messages:]
+
+            msg_ids = sorted(matched_ids, key=lambda x: int(x))[-max_messages:]
             for mid in reversed(msg_ids):
                 st, msg_data = imap.fetch(mid, "(RFC822)")
                 if st != "OK" or not msg_data or not msg_data[0]:
@@ -214,25 +290,33 @@ def check_bounces(settings: Settings, max_messages: int = 25) -> list[dict[str, 
                     continue
                 parsed = email.message_from_bytes(raw)
                 subj = str(parsed.get("Subject", ""))
-                frm = str(parsed.get("From", ""))
-                parts: list[str] = [subj, frm]
-                for part in parsed.walk():
-                    ctype = part.get_content_type()
-                    if ctype in ("text/plain", "message/delivery-status"):
-                        payload = part.get_payload(decode=True)
-                        if payload:
-                            parts.append(payload.decode("utf-8", errors="ignore"))
-                blob = "\n".join(parts)
+                date_hdr = str(parsed.get("Date", ""))
+                blob, recipients = _extract_bounce_recipients(parsed)
                 if not BOUNCE_MARKER_RE.search(blob):
                     continue
-                for addr in EMAIL_IN_TEXT_RE.findall(blob):
-                    low = addr.strip().lower()
-                    if low in sent_map:
-                        reason = f"Bounce detected in inbox ({subj[:60]})"
-                        domain = low.split("@")[-1]
-                        mark_email_invalid(settings.db_path, low, domain=domain, reason=reason)
-                        update_job(settings.db_path, sent_map[low], error=f"BOUNCE: {reason}")
-                        bounces.append({"email": low, "reason": reason, "job_id": str(sent_map[low])})
+                for low in recipients:
+                    if low not in sent_map:
+                        continue
+                    reason = f"Bounce detected in inbox ({subj[:60]})"
+                    if date_hdr:
+                        reason = f"{reason} [{date_hdr[:25]}]"
+                    domain = low.split("@")[-1]
+                    mark_email_invalid(settings.db_path, low, domain=domain, reason=reason)
+                    for job_id, prev_status in sent_map[low]:
+                        if job_id in seen_bounce_ids:
+                            continue
+                        seen_bounce_ids.add(job_id)
+                        if prev_status != "BOUNCED":
+                            update_job(
+                                settings.db_path,
+                                job_id,
+                                status="BOUNCED",
+                                error=f"BOUNCE: {reason}",
+                                email_confidence="BOUNCED",
+                                email_send_allowed=False,
+                                email_verify_error=reason,
+                            )
+                            bounces.append({"email": low, "reason": reason, "job_id": str(job_id)})
     except Exception as exc:
         logger.warning("IMAP bounce check skipped/failed: %s", exc)
     return bounces

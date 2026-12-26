@@ -38,3 +38,34 @@ Reports are saved to `auto_apply\reports\report_YYYY-MM-DD.md` and screenshots t
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\setup_schedule.ps1
 ```
+
+## 5. Phase 4 + Phase 5 Discovery, Verification & Matching
+
+`auto_apply` now includes reusable, read-only public discovery adapters and a central verification + fresher-matching pipeline:
+
+- **Providers (`discovery_providers.py`):**
+  - `GreenhouseProvider` (`https://boards-api.greenhouse.io/v1/boards/{slug}/jobs?content=true`)
+  - `LeverProvider` (`https://api.lever.co/v0/postings/{slug}?mode=json`)
+  - `AshbyProvider` (`https://api.ashbyhq.com/posting-api/job-board/{slug}`)
+  - `OfficialCareerPageProvider` (Schema.org `JobPosting` JSON-LD on official company career pages)
+  - Note: Public feeds are read-only; no API submission credentials are assumed or used.
+- **Verification, Deduplication & Matching (`job_verifier.py`):**
+  - Configured via `DISCOVERY_CONFIG` and `MATCH_WEIGHTS` in `config.py` (`Ahmedabad, Gujarat, India`, `nearby_radius_km=50`, `include_india_remote=True`, `experience_level="fresher"`, `company_scope="all"`).
+  - Separates `verification_status` (`VERIFIED_ACTIVE`, `VERIFIED_CLOSED`, `NEEDS_REVIEW`, `UNVERIFIED`, `INVALID_LISTING`, `DUPLICATE`) from application `status` (`APPLIED_EMAIL`, `APPLIED_FORM`, `BOUNCED`, etc.) so application history is never overwritten.
+  - Strictly checks India-remote eligibility (rejects US/EU-only remote roles) and flags missing experience as `UNKNOWN`.
+- **Safe Discovery-Only Command (never sends emails or submits applications):**
+
+```powershell
+python run_daily.py --discover-only
+```
+
+- **Run Offline Tests:**
+
+```powershell
+.\.venv\Scripts\python.exe -m unittest discover -s tests -v
+```
+
+### Limitations
+- Public ATS providers only return companies whose board slug is registered in the `companies` table.
+- Job boards (SimplyHired, Indeed, Naukri) are treated as `NEEDS_REVIEW` leads unless confirmed on an official career page or ATS listing.
+- Workday, SmartRecruiters, and Oracle Recruiting are detected by URL only and are not auto-fetched or auto-submitted.
