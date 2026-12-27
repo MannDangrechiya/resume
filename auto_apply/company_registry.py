@@ -220,9 +220,16 @@ def probe_company_official_site(
                     break
                 if not found_career:
                     txt = a.get_text(" ", strip=True).lower()
-                    if any(k in href.lower() or k in txt for k in ("career", "jobs", "openings", "join us")):
+                    if any(k in href.lower() or k in text for k in ("career", "jobs", "openings", "join us")) if False else any(k in href.lower() or k in txt for k in ("career", "jobs", "openings", "join us")):
                         if extract_domain(full) == domain and not ASSET_EXT_RE.search(full):
                             found_career = full
+            if not found_ats:
+                for raw_u in re.findall(r"https?://[A-Za-z0-9._-]+(?:\.keka\.com/careers|\.freshteam\.com/jobs|boards\.greenhouse\.io/[A-Za-z0-9_-]+|jobs\.lever\.co/[A-Za-z0-9_-]+|jobs\.ashbyhq\.com/[A-Za-z0-9_-]+)", html):
+                    a_ats, a_slug = detect_ats_from_url(raw_u)
+                    if a_ats and a_slug:
+                        found_ats, found_slug = a_ats, a_slug
+                        found_career = raw_u
+                        break
             if found_ats or has_jsonld:
                 break
     finally:
@@ -234,6 +241,7 @@ def probe_company_official_site(
             "ok": True,
             "verified": True,
             "verification_status": "VERIFIED",
+            "confidence": 90,
             "reason": f"Official career page links to {found_ats} board ({found_slug})",
             "career_url": found_career,
             "ats_provider": found_ats,
@@ -246,6 +254,7 @@ def probe_company_official_site(
             "ok": True,
             "verified": True,
             "verification_status": "VERIFIED",
+            "confidence": 85,
             "reason": "Official career page exposes Schema.org JobPosting JSON-LD",
             "career_url": found_career,
             "ats_provider": "",
@@ -258,6 +267,7 @@ def probe_company_official_site(
             "ok": True,
             "verified": False,
             "verification_status": "NEEDS_REVIEW",
+            "confidence": 55,
             "reason": "Career page reachable but no supported ATS board or JSON-LD detected",
             "career_url": found_career,
             "ats_provider": found_ats,
@@ -270,6 +280,7 @@ def probe_company_official_site(
             "ok": True,
             "verified": False,
             "verification_status": "NEEDS_REVIEW",
+            "confidence": 40,
             "reason": "Official site reachable but no career page found",
             "career_url": "",
             "ats_provider": "",
@@ -281,6 +292,7 @@ def probe_company_official_site(
         "ok": False,
         "verified": False,
         "verification_status": "UNVERIFIED",
+        "confidence": 0,
         "reason": f"Official site unreachable: {last_error[:120]}",
         "career_url": "",
         "ats_provider": "",
@@ -361,6 +373,7 @@ def enrich_registry_batch(
             last_error=res["error"],
             retry_count=0 if res["ok"] else prev_retries + 1,
             next_retry_at="" if res["verified"] else next_retry,
+            confidence=int(res.get("confidence", 0)),
             source_evidence=f"live_probe:{res['verification_status']}",
         )
     return stats
@@ -382,7 +395,10 @@ def main() -> None:
     init_db(settings.db_path)
 
     if args.seed:
-        print("SEED:", json.dumps(seed_registry_from_existing_jobs(settings.db_path)))
+        from discover import sync_excel_companies_to_registry
+
+        print("SEED_JOBS:", json.dumps(seed_registry_from_existing_jobs(settings.db_path)))
+        print("SEED_EXCEL:", json.dumps(sync_excel_companies_to_registry(settings)))
 
     totals = {"attempted": 0, "verified": 0, "needs_review": 0, "failed": 0, "ats_detected": {}}
     for b in range(max(1, args.max_batches)):

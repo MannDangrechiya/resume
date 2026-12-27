@@ -36,7 +36,7 @@ DISCOVERY_CONFIG: dict[str, object] = {
     "primary_location": "Ahmedabad, Gujarat, India",
     "nearby_radius_km": 50,
     "include_india_remote": True,
-    "experience_level": "fresher",
+    "experience_level": "0-2_years",
     "company_scope": "all",
     "prioritize_mncs": True,
     "include_startups": True,
@@ -58,8 +58,14 @@ MATCH_WEIGHTS: dict[str, int] = {
 CANDIDATE_KNOWN_SKILLS: tuple[str, ...] = (
     "flutter",
     "dart",
+    "riverpod",
     "provider",
     "getx",
+    "bloc",
+    "freezed",
+    "dio",
+    "drift",
+    "sqlite",
     "firebase",
     "rest api",
     "rest apis",
@@ -67,7 +73,16 @@ CANDIDATE_KNOWN_SKILLS: tuple[str, ...] = (
     "shorebird",
     "android",
     "mobile",
-    "bloc",
+    "kotlin",
+    "java",
+    "python",
+    "typescript",
+    "sql",
+    "fastapi",
+    "next.js",
+    "docker",
+    "ble",
+    "ci/cd",
 )
 
 
@@ -100,6 +115,11 @@ class Settings:
 
 
 def get_settings() -> Settings:
+    # Safe defaults remain effective even if environment variables contain unsafe values.
+    # Live sending/submission requires BOTH explicit env opt-in AND explicit per-job approval.
+    explicit_live_opt_in = _parse_bool(os.getenv("ALLOW_LIVE_OUTREACH"), False)
+    raw_send = _parse_bool(os.getenv("AUTO_SEND_EMAILS"), False)
+    raw_submit = _parse_bool(os.getenv("AUTO_SUBMIT_FORMS"), False)
     return Settings(
         gemini_api_key=os.getenv("GEMINI_API_KEY", "").strip(),
         gmail_address=os.getenv("GMAIL_ADDRESS", "manndangrechiya@gmail.com").strip(),
@@ -137,9 +157,9 @@ def get_settings() -> Settings:
             ["Ahmedabad", "Gandhinagar", "Remote India"],
         ),
         max_daily_applications=int(os.getenv("MAX_DAILY_APPLICATIONS", "100")),
-        auto_send_emails=_parse_bool(os.getenv("AUTO_SEND_EMAILS"), False),
-        auto_submit_forms=_parse_bool(os.getenv("AUTO_SUBMIT_FORMS"), False),
-        require_explicit_approval=_parse_bool(os.getenv("REQUIRE_EXPLICIT_APPROVAL"), True),
+        auto_send_emails=bool(explicit_live_opt_in and raw_send),
+        auto_submit_forms=bool(explicit_live_opt_in and raw_submit),
+        require_explicit_approval=True,
         applicant_name=os.getenv("APPLICANT_NAME", "Mann Dangrechiya").strip(),
         applicant_phone=os.getenv("APPLICANT_PHONE", "+91 8866945433").strip(),
         applicant_email=os.getenv("APPLICANT_EMAIL", "manndangrechiya@gmail.com").strip(),

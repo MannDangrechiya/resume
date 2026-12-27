@@ -20,7 +20,7 @@ def main() -> None:
     parser.add_argument("--discover-only", action="store_true", help="Only discover and store new jobs.")
     parser.add_argument(
         "--mode",
-        choices=["discover-only", "prepare", "sync-gmail", "full"],
+        choices=["discover-only", "verify-only", "prepare", "sync-gmail", "full"],
         default="full",
         help="Safe operational mode (default: full; approval gate remains enforced).",
     )
@@ -31,10 +31,19 @@ def main() -> None:
     try:
         with single_instance_lock(lock_path):
             settings = get_settings()
+            if args.mode == "verify-only":
+                from company_registry import enrich_registry_batch
+                from db import get_discovery_coverage_stats, init_db
+
+                init_db(settings.db_path)
+                batch_res = enrich_registry_batch(settings.db_path, limit=args.limit or 25, workers=6)
+                cov = get_discovery_coverage_stats(settings.db_path)
+                logger.info("Verify-only finished: %s | Coverage: %s", batch_res, cov)
+                return
             if args.mode == "sync-gmail":
                 import sync_gmail_applications
 
-                sync_gmail_applications.main()
+                sync_gmail_applications.main([])
                 return
             discover_only = args.discover_only or args.mode == "discover-only"
             dry_run = args.dry_run or args.mode == "prepare"

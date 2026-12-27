@@ -37,6 +37,8 @@ class DiscoveredVacancy:
     workplace_type: str = ""  # remote | hybrid | onsite | ""
     description: str = ""
     published_at: str = ""
+    salary_text: str = ""
+    employment_type: str = ""
     company_size: str = "UNKNOWN"
     is_mnc: bool = False
     hr_email: str = ""
@@ -82,6 +84,12 @@ def detect_ats_from_url(url: str) -> tuple[str, str]:
         return "workday", host.split(".")[0]
     if "smartrecruiters.com" in host:
         return "smartrecruiters", (parts[0] if parts else "")
+    if host.endswith(".keka.com") and host != "keka.com":
+        return "keka", host.split(".")[0]
+    if host.endswith(".freshteam.com") and host != "freshteam.com":
+        return "freshteam", host.split(".")[0]
+    if "zohorecruit." in host or "jobs.zoho." in host:
+        return "zoho_recruit", host.split(".")[0]
     if "oraclecloud.com" in host or "taleo.net" in host:
         return "oracle", ""
     return "", ""
@@ -645,6 +653,426 @@ class OfficialCareerPageProvider(DiscoveryProvider):
                     stats.last_success_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
                 except Exception as exc:
                     stats.errors.append(f"{career_url}: {exc}")
+        finally:
+            if owns_client:
+                http.close()
+        return vacancies, stats
+
+
+class SimplyHiredProvider(DiscoveryProvider):
+    """Public SimplyHired India search + detail-page parser (`__NEXT_DATA__` + JSON-LD)."""
+
+    name = "simplyhired_in"
+    _SENIOR_PREFILTER_RE = re.compile(
+        r"\b(senior|sr\.?|lead|architect|principal|staff|manager|head|3\+|4\+|5\+|6\+|7\+|8\+|"
+        r"2\s*(?:y|yrs?|years?)?\s*(?:-|to|\+)\s*[3-9]\s*(?:y|yrs?|years?)|"
+        r"[3-9]\s*(?:-|to|\+)\s*\d*\s*(?:y|yrs?|years?))\b",
+        re.IGNORECASE,
+    )
+    _FLUTTER_PREFILTER_RE = re.compile(
+        r"\b(flutter|dart|mobile\s*(?:app(?:lication)?\s*)?(?:dev|engineer)|android\s*(?:dev|engineer)|"
+        r"cross[\s-]?platform|trainee\s+software|junior\s+software|react\s*native)\b",
+        re.IGNORECASE,
+    )
+
+    def __init__(
+        self,
+        queries: list[tuple[str, str]],
+        *,
+        max_details: int = 60,
+        timeout: float = 15.0,
+        delay_seconds: float = 0.2,
+    ) -> None:
+        self.queries = list(queries)
+        self.max_details = max(1, int(max_details))
+        self.timeout = timeout
+        self.delay_seconds = delay_seconds
+
+    @staticmethod
+    def parse_search_html(
+        html: str,
+        *,
+        search_url: str,
+        search_location: str = "",
+    ) -> list[dict[str, Any]]:
+        soup = BeautifulSoup(html or "", "html.parser")
+        items: list[dict[str, Any]] = []
+        seen_urls: set[str] = set()
+
+        nd = soup.select_one("script#__NEXT_DATA__")
+        if nd and nd.string:
+            try:
+                data = json.loads(nd.string)
+                pp = data.get("props", {}).get("pageProps", {})
+                for j in pp.get("jobs") or []:
+                    if not isinstance(j, dict):
+                        continue
+                    job_key = str(j.get("jobKey") or "").strip()
+                    title = str(j.get("title") or "").strip()
+                    if not job_key or not title:
+                        continue
+                    listing_url = f"https://www.simplyhired.co.in/job/{job_key}"
+                    if listing_url in seen_urls:
+                        continue
+                    seen_urls.add(listing_url)
+                    rem_attrs = [str(x).lower() for x in (j.get("remoteAttributes") or [])]
+                    loc = str(j.get("location") or search_location or "").strip()
+                    workplace = "remote" if ("remote" in rem_attrs or "remote" in loc.lower()) else ""
+                    items.append(
+                        {
+                            "job_key": job_key,
+                            "listing_url": listing_url,
+                            "title": title[:160],
+                            "company": str(j.get("company") or "").strip(),
+                            "location": loc,
+                            "workplace_type": workplace,
+                            "snippet": _strip_html(str(j.get("snippet") or "")),
+                            "published_ts": int(j.get("dateOnIndeed") or 0) if str(j.get("dateOnIndeed") or "").isdigit() else 0,
+                            "search_location": search_location,
+                        }
+                    )
+            except Exception:
+                pass
+
+        if items:
+            return items
+
+        # Fallback: extract job links cleanly from HTML anchors
+        for a in soup.select('a[href*="/job/"]'):
+            href = (a.get("href") or "").strip()
+            title = a.get_text(" ", strip=True)
+            if not href or not title or len(title) < 4:
+                continue
+            full_url = urllib.parse.urljoin(search_url, href).split("?")[0]
+            if "/job/" not in full_url or full_url in seen_urls:
+                continue
+            seen_urls.add(full_url)
+            job_key = full_url.rstrip("/").split("/")[-1]
+            items.append(
+                {
+                    "job_key": job_key,
+                    "listing_url": full_url,
+                    "title": title[:160],
+                    "company": "",
+                    "location": search_location,
+                    "workplace_type": "remote" if "remote" in (search_location or "").lower() else "",
+                    "snippet": "",
+                    "published_ts": 0,
+                    "search_location": search_location,
+                }
+            )
+        return items
+
+    @staticmethod
+    def parse_detail_html(
+        html: str,
+        *,
+        listing_url: str,
+        fallback: dict[str, Any] | None = None,
+    ) -> DiscoveredVacancy | None:
+        fb = fallback or {}
+        soup = BeautifulSoup(html or "", "html.parser")
+        pp: dict[str, Any] = {}
+        nd = soup.select_one("script#__NEXT_DATA__")
+        if nd and nd.string:
+            try:
+                pp = json.loads(nd.string).get("props", {}).get("pageProps", {}) or {}
+            except Exception:
+                pp = {}
+
+        jsonld: dict[str, Any] = {}
+        for script in soup.select('script[type="application/ld+json"]'):
+            try:
+                payload = json.loads(script.string or "{}")
+                candidates = payload if isinstance(payload, list) else payload.get("@graph", [payload]) if isinstance(payload, dict) else []
+                for item in candidates:
+                    if isinstance(item, dict) and str(item.get("@type") or "").lower() == "jobposting":
+                        jsonld = item
+                        break
+                if jsonld:
+                    break
+            except Exception:
+                continue
+
+        title = str(pp.get("jobTitle") or jsonld.get("title") or fb.get("title") or "").strip()
+        if not title:
+            return None
+
+        hiring = jsonld.get("hiringOrganization") or {}
+        ld_company = str(hiring.get("name") or "").strip() if isinstance(hiring, dict) else ""
+        company = str(pp.get("employerName") or ld_company or fb.get("company") or "").strip()
+
+        ld_loc = ""
+        loc_raw = jsonld.get("jobLocation") or {}
+        if isinstance(loc_raw, dict):
+            addr = loc_raw.get("address") or {}
+            if isinstance(addr, dict):
+                ld_loc = ", ".join(
+                    str(addr.get(k) or "").strip()
+                    for k in ("addressLocality", "addressRegion", "addressCountry")
+                    if addr.get(k)
+                )
+        location = str(pp.get("formattedLocation") or ld_loc or fb.get("location") or "").strip()
+
+        ws_list = [str(x).lower() for x in (pp.get("workSettings") or [])]
+        workplace_type = str(fb.get("workplace_type") or "")
+        if "remote" in ws_list or str(jsonld.get("jobLocationType") or "").upper() == "TELECOMMUTE" or "remote" in location.lower():
+            workplace_type = "remote"
+
+        raw_desc = str(pp.get("jobDescriptionHtml") or jsonld.get("description") or "")
+        description = _strip_html(raw_desc) if raw_desc else str(fb.get("snippet") or "")
+
+        pub_ms = pp.get("datePublished") or pp.get("dateOnIndeed")
+        published_at = str(jsonld.get("datePosted") or "").strip()
+        if isinstance(pub_ms, (int, float)) and pub_ms > 0:
+            published_at = time.strftime("%Y-%m-%d", time.gmtime(float(pub_ms) / 1000.0))
+
+        is_open: bool | None = True
+        if pp and (pp.get("jobFound") is False or pp.get("expired") is True):
+            is_open = False
+
+        job_key = str(pp.get("jobKey") or fb.get("job_key") or listing_url.rstrip("/").split("/")[-1]).strip()
+        canonical_url = f"https://www.simplyhired.co.in/job/{job_key}" if job_key else listing_url
+
+        ld_url = str(jsonld.get("url") or "").strip()
+        application_url = canonical_url
+        if ld_url.startswith(("http://", "https://")) and "/out?" not in ld_url and "/api/auth" not in ld_url:
+            application_url = ld_url
+
+        salary_text = str(pp.get("compensation") or "").strip()
+        if not salary_text and isinstance(jsonld.get("baseSalary"), dict):
+            val_obj = jsonld["baseSalary"].get("value") or {}
+            if isinstance(val_obj, dict) and (val_obj.get("value") or val_obj.get("minValue")):
+                curr = str(jsonld["baseSalary"].get("currency") or "")
+                salary_text = f"{curr} {val_obj.get('value') or val_obj.get('minValue')}".strip()
+
+        job_types_raw = pp.get("jobTypes") or jsonld.get("employmentType") or []
+        if isinstance(job_types_raw, list):
+            employment_type = ", ".join(str(x).strip() for x in job_types_raw if str(x).strip())
+        else:
+            employment_type = str(job_types_raw).strip()
+
+        ats_provider, _ = detect_ats_from_url(application_url)
+        evidence = f"simplyhired_detail:{job_key}" + (f";pub={published_at}" if published_at else "")
+        return DiscoveredVacancy(
+            company=company,
+            title=title[:160],
+            source="simplyhired_in",
+            listing_url=canonical_url,
+            application_url=application_url,
+            ats_provider=ats_provider,
+            location=location,
+            workplace_type=workplace_type,
+            description=description,
+            published_at=published_at,
+            salary_text=salary_text,
+            employment_type=employment_type,
+            is_open=is_open,
+            source_evidence=evidence,
+            raw_meta={"search_location": str(fb.get("search_location") or ""), "job_types": pp.get("jobTypes") or []},
+        )
+
+    def discover(self, client: httpx.Client | None = None) -> tuple[list[DiscoveredVacancy], ProviderStats]:
+        stats = ProviderStats(provider=self.name)
+        owns_client = client is None
+        http = client or httpx.Client(headers={"User-Agent": USER_AGENT}, timeout=self.timeout, follow_redirects=True)
+        cards_by_url: dict[str, dict[str, Any]] = {}
+
+        try:
+            for role, loc in self.queries:
+                stats.companies_scanned += 1
+                q_role = urllib.parse.quote_plus(role)
+                q_loc = urllib.parse.quote_plus(loc)
+                search_url = f"https://www.simplyhired.co.in/search?q={q_role}&l={q_loc}"
+                try:
+                    resp = fetch_with_retry(http, search_url, min_interval_sec=self.delay_seconds)
+                    if resp.status_code != 200:
+                        stats.errors.append(f"{search_url}: HTTP {resp.status_code}")
+                        continue
+                    for card in self.parse_search_html(resp.text, search_url=search_url, search_location=loc):
+                        url = card["listing_url"]
+                        if url not in cards_by_url:
+                            cards_by_url[url] = card
+                except Exception as exc:
+                    stats.errors.append(f"{search_url}: {exc}")
+
+            # Pre-filter obvious non-mobile and senior titles before detail fetches, prioritize newest first
+            filtered_cards = [
+                c
+                for c in cards_by_url.values()
+                if self._FLUTTER_PREFILTER_RE.search(c.get("title") or "")
+                and not self._SENIOR_PREFILTER_RE.search(c.get("title") or "")
+            ]
+            filtered_cards.sort(
+                key=lambda c: (
+                    0 if any(k in (c.get("search_location") or "").lower() for k in ("ahmedabad", "gandhinagar", "remote")) else 1,
+                    -int(c.get("published_ts") or 0),
+                )
+            )
+
+            vacancies: list[DiscoveredVacancy] = []
+            for card in filtered_cards[: self.max_details]:
+                detail_url = card["listing_url"]
+                try:
+                    dresp = fetch_with_retry(http, detail_url, min_interval_sec=self.delay_seconds)
+                    if dresp.status_code in (404, 410):
+                        vac = DiscoveredVacancy(
+                            company=card.get("company", ""),
+                            title=card.get("title", ""),
+                            source="simplyhired_in",
+                            listing_url=detail_url,
+                            application_url=detail_url,
+                            location=card.get("location", ""),
+                            workplace_type=card.get("workplace_type", ""),
+                            description=card.get("snippet", ""),
+                            is_open=False,
+                            source_evidence=f"simplyhired_detail_http_{dresp.status_code}",
+                        )
+                        vacancies.append(vac)
+                        continue
+                    if dresp.status_code != 200:
+                        stats.errors.append(f"{detail_url}: HTTP {dresp.status_code}")
+                        continue
+                    vac = self.parse_detail_html(dresp.text, listing_url=detail_url, fallback=card)
+                    if vac is not None:
+                        vacancies.append(vac)
+                        stats.listings_retrieved += 1
+                        stats.last_success_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                except Exception as exc:
+                    stats.errors.append(f"{detail_url}: {exc}")
+        finally:
+            if owns_client:
+                http.close()
+        return vacancies, stats
+
+
+class KekaProvider(DiscoveryProvider):
+    """Public Keka Hire embedjobs active listings provider (read-only JSON API)."""
+
+    name = "keka"
+
+    def __init__(self, boards: list[dict[str, str]], timeout: float = 12.0) -> None:
+        self.boards = boards  # [{"slug": "webito", "company": "Webito Infotech", "official_url": "..."}]
+        self.timeout = timeout
+
+    @staticmethod
+    def extract_portal_config(portal_html: str) -> tuple[str, str]:
+        """Extract (identifier, portal_name) from Keka career portal HTML or `/ats/documents/...` script."""
+        ident_m = re.search(r"identifier\s*:\s*['\"]([0-9a-f-]{16,})['\"]", portal_html or "", re.IGNORECASE)
+        if not ident_m:
+            ident_m = re.search(r"/ats/documents/([0-9a-f-]{16,})/careerportal/", portal_html or "", re.IGNORECASE)
+        portal_m = re.search(r"portalName\s*:\s*['\"]([A-Za-z0-9_-]+)['\"]", portal_html or "", re.IGNORECASE)
+        return (ident_m.group(1) if ident_m else ""), (portal_m.group(1) if portal_m else "default")
+
+    @staticmethod
+    def parse_response(
+        items: list[dict[str, Any]],
+        *,
+        slug: str,
+        company: str = "",
+        official_url: str = "",
+        company_size: str = "UNKNOWN",
+        is_mnc: bool = False,
+    ) -> list[DiscoveredVacancy]:
+        out: list[DiscoveredVacancy] = []
+        comp_name = company or slug.replace("-", " ").title()
+        career_url = f"https://{slug}.keka.com/careers"
+        dom = urllib.parse.urlparse(official_url).netloc.lower().removeprefix("www.") if official_url else f"{slug}.keka.com"
+
+        for j in items or []:
+            if not isinstance(j, dict):
+                continue
+            job_id = str(j.get("id") or "").strip()
+            title = str(j.get("title") or "").strip()
+            if not job_id or not title:
+                continue
+            listing_url = f"https://{slug}.keka.com/careers/jobdetails/{job_id}"
+            locs = j.get("jobLocations") or []
+            loc_parts: list[str] = []
+            if isinstance(locs, list):
+                for l in locs:
+                    if isinstance(l, dict):
+                        txt = ", ".join(str(l.get(k) or "").strip() for k in ("city", "state", "countryName") if l.get(k))
+                        if txt:
+                            loc_parts.append(txt)
+            loc = " | ".join(loc_parts) or str(j.get("locationName") or "").strip()
+            desc = _strip_html(str(j.get("description") or ""))
+            pub = str(j.get("publishedDate") or j.get("createdOn") or "").strip()[:10]
+            wp = "remote" if (j.get("isRemote") or "remote" in loc.lower()) else ""
+            emp_type = str(j.get("jobTypeName") or "").strip()
+            out.append(
+                DiscoveredVacancy(
+                    company=comp_name,
+                    title=title,
+                    source="keka_api",
+                    listing_url=listing_url,
+                    application_url=listing_url,
+                    official_company_url=official_url or career_url,
+                    career_page_url=career_url,
+                    company_domain=dom,
+                    ats_provider="keka",
+                    ats_job_id=job_id,
+                    location=loc,
+                    workplace_type=wp,
+                    description=desc,
+                    published_at=pub,
+                    employment_type=emp_type,
+                    company_size=company_size,
+                    is_mnc=is_mnc,
+                    is_open=True,
+                    source_evidence=f"keka_public_api:{slug}",
+                )
+            )
+        return out
+
+    def discover(self, client: httpx.Client | None = None) -> tuple[list[DiscoveredVacancy], ProviderStats]:
+        stats = ProviderStats(provider=self.name)
+        vacancies: list[DiscoveredVacancy] = []
+        owns_client = client is None
+        http = client or httpx.Client(headers={"User-Agent": USER_AGENT}, timeout=self.timeout, follow_redirects=True)
+        try:
+            for board in self.boards:
+                slug = (board.get("slug") or "").strip()
+                if not slug:
+                    continue
+                stats.companies_scanned += 1
+                base_careers = f"https://{slug}.keka.com/careers"
+                try:
+                    resp = fetch_with_retry(http, base_careers)
+                    if resp.status_code != 200:
+                        stats.errors.append(f"{slug}: HTTP {resp.status_code}")
+                        continue
+                    ident, portal = self.extract_portal_config(resp.text)
+                    doc_m = re.search(r"fetch\(\s*['\"](/ats/documents/[^'\"]+)['\"]", resp.text)
+                    if doc_m and (not ident or portal == "default"):
+                        doc_url = f"https://{slug}.keka.com{doc_m.group(1)}"
+                        dresp = fetch_with_retry(http, doc_url)
+                        if dresp.status_code == 200:
+                            ident2, portal2 = self.extract_portal_config(dresp.text)
+                            ident = ident2 or ident
+                            portal = portal2 or portal
+                    if not ident:
+                        stats.errors.append(f"{slug}: Keka portal identifier not found")
+                        continue
+                    api_url = f"https://{slug}.keka.com/careers/api/embedjobs/{portal}/active/{ident}"
+                    aresp = fetch_with_retry(http, api_url)
+                    if aresp.status_code != 200:
+                        stats.errors.append(f"{slug}: HTTP {aresp.status_code} on embedjobs")
+                        continue
+                    data = aresp.json()
+                    parsed = self.parse_response(
+                        data if isinstance(data, list) else (data.get("data") or []),
+                        slug=slug,
+                        company=board.get("company", ""),
+                        official_url=board.get("official_url", ""),
+                        company_size=board.get("company_size", "UNKNOWN"),
+                        is_mnc=bool(board.get("is_mnc", False)),
+                    )
+                    vacancies.extend(parsed)
+                    stats.listings_retrieved += len(parsed)
+                    stats.last_success_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                except Exception as exc:
+                    stats.errors.append(f"{slug}: {exc}")
         finally:
             if owns_client:
                 http.close()

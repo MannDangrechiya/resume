@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import csv
+import hashlib
+import json
 import re
 import sqlite3
 from contextlib import contextmanager
@@ -21,6 +23,10 @@ VALID_STATUSES = {
     "QA_APPROVED",
     "QA_REJECTED",
     "AWAITING_APPROVAL",
+    "APPROVED",
+    "SUBMITTED",
+    "SUBMISSION_FAILED",
+    "CANCELLED",
     "APPLIED_FORM",
     "APPLIED_EMAIL",
     "BOUNCED",
@@ -102,6 +108,7 @@ def infer_priority_tier(
     hr_email: str = "",
     qa_notes: str = "",
     error: str = "",
+    job_location: str = "",
 ) -> int:
     """Classify job row into priority tier: 1 (Ahm/Gnr/GIFT), 2 (Remote/Gujarat), 3 (Other India/Enterprise)."""
     low_url = (url or "").lower()
@@ -109,7 +116,7 @@ def infer_priority_tier(
         haystack = company or ""
     else:
         netloc = urlparse(url).netloc if "://" in (url or "") else ""
-        haystack = " ".join(x for x in (company, role, hr_email, netloc, qa_notes, error) if x)
+        haystack = " ".join(x for x in (company, role, job_location, hr_email, netloc, qa_notes, error) if x)
 
     if TIER_1_RE.search(haystack):
         return 1
@@ -128,7 +135,7 @@ def backfill_priority_tiers(db_path: Path) -> dict[int, int]:
     with get_conn(db_path) as conn:
         rows = conn.execute(
             """
-            SELECT id, company, role, url, source, hr_email, qa_notes, error, priority_tier
+            SELECT id, company, role, url, source, hr_email, qa_notes, error, job_location, priority_tier
             FROM jobs
             WHERE status IN ('DISCOVERED', 'QA_APPROVED')
             """
@@ -143,6 +150,7 @@ def backfill_priority_tiers(db_path: Path) -> dict[int, int]:
                 hr_email=str(r["hr_email"] or ""),
                 qa_notes=str(r["qa_notes"] or ""),
                 error=str(r["error"] or ""),
+                job_location=str(r["job_location"] or ""),
             )
             counts[tier] = counts.get(tier, 0) + 1
             if int(r["priority_tier"] or 0) != tier:
@@ -271,6 +279,13 @@ def init_db(db_path: Path) -> None:
             ("match_breakdown_json", "ALTER TABLE jobs ADD COLUMN match_breakdown_json TEXT NOT NULL DEFAULT ''"),
             ("match_explanation", "ALTER TABLE jobs ADD COLUMN match_explanation TEXT NOT NULL DEFAULT ''"),
             ("published_at", "ALTER TABLE jobs ADD COLUMN published_at TEXT NOT NULL DEFAULT ''"),
+            ("salary_text", "ALTER TABLE jobs ADD COLUMN salary_text TEXT NOT NULL DEFAULT ''"),
+            ("employment_type", "ALTER TABLE jobs ADD COLUMN employment_type TEXT NOT NULL DEFAULT ''"),
+            ("cover_letter_text", "ALTER TABLE jobs ADD COLUMN cover_letter_text TEXT NOT NULL DEFAULT ''"),
+            ("cover_letter_pdf_path", "ALTER TABLE jobs ADD COLUMN cover_letter_pdf_path TEXT NOT NULL DEFAULT ''"),
+            ("resume_path", "ALTER TABLE jobs ADD COLUMN resume_path TEXT NOT NULL DEFAULT ''"),
+            ("application_answers_json", "ALTER TABLE jobs ADD COLUMN application_answers_json TEXT NOT NULL DEFAULT ''"),
+            ("prepared_at", "ALTER TABLE jobs ADD COLUMN prepared_at TEXT NOT NULL DEFAULT ''"),
         ]
         for col_name, ddl in job_migrations:
             if col_name not in job_cols:
@@ -314,6 +329,7 @@ def init_db(db_path: Path) -> None:
             ("last_error", "ALTER TABLE companies ADD COLUMN last_error TEXT NOT NULL DEFAULT ''"),
             ("retry_count", "ALTER TABLE companies ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0"),
             ("next_retry_at", "ALTER TABLE companies ADD COLUMN next_retry_at TEXT NOT NULL DEFAULT ''"),
+            ("confidence", "ALTER TABLE companies ADD COLUMN confidence INTEGER NOT NULL DEFAULT 0"),
         ]
         for col_name, ddl in comp_migrations:
             if col_name not in comp_cols:
@@ -348,7 +364,43 @@ def init_db(db_path: Path) -> None:
                 status TEXT NOT NULL DEFAULT 'PENDING',
                 note TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL,
-                decided_at TEXT NOT NULL DEFAULT ''
+                decided_at TEXT NOT NULL DEFAULT '',
+                content_hash TEXT NOT NULL DEFAULT '',
+                resume_path TEXT NOT NULL DEFAULT '',
+                cover_letter TEXT NOT NULL DEFAULT '',
+                answers_json TEXT NOT NULL DEFAULT ''
+            )
+            """
+        )
+        app_cols = {r["name"] for r in conn.execute("PRAGMA table_info(approval_requests)").fetchall()}
+        for col_name, ddl in (
+            ("content_hash", "ALTER TABLE approval_requests ADD COLUMN content_hash TEXT NOT NULL DEFAULT ''"),
+            ("resume_path", "ALTER TABLE approval_requests ADD COLUMN resume_path TEXT NOT NULL DEFAULT ''"),
+            ("cover_letter", "ALTER TABLE approval_requests ADD COLUMN cover_letter TEXT NOT NULL DEFAULT ''"),
+            ("answers_json", "ALTER TABLE approval_requests ADD COLUMN answers_json TEXT NOT NULL DEFAULT ''"),
+        ):
+            if col_name not in app_cols:
+                conn.execute(ddl)
+
+        # Discovery Health & per-source telemetry
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS discovery_runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                provider TEXT NOT NULL,
+                companies_scanned INTEGER NOT NULL DEFAULT 0,
+                listings_discovered INTEGER NOT NULL DEFAULT 0,
+                details_fetched INTEGER NOT NULL DEFAULT 0,
+                active_verified INTEGER NOT NULL DEFAULT 0,
+                flutter_verified INTEGER NOT NULL DEFAULT 0,
+                fresher_count INTEGER NOT NULL DEFAULT 0,
+                india_remote_count INTEGER NOT NULL DEFAULT 0,
+                duplicates INTEGER NOT NULL DEFAULT 0,
+                filtered_irrelevant INTEGER NOT NULL DEFAULT 0,
+                errors_count INTEGER NOT NULL DEFAULT 0,
+                error_sample TEXT NOT NULL DEFAULT '',
+                duration_sec REAL NOT NULL DEFAULT 0.0,
+                recorded_at TEXT NOT NULL
             )
             """
         )
@@ -397,6 +449,7 @@ def init_db(db_path: Path) -> None:
             ("idx_companies_norm_name", "CREATE INDEX IF NOT EXISTS idx_companies_norm_name ON companies(normalized_name)"),
             ("idx_approval_job_status", "CREATE INDEX IF NOT EXISTS idx_approval_job_status ON approval_requests(job_id, status)"),
             ("idx_gmail_events_job_id", "CREATE INDEX IF NOT EXISTS idx_gmail_events_job_id ON gmail_events(job_id)"),
+            ("idx_discovery_runs_provider", "CREATE INDEX IF NOT EXISTS idx_discovery_runs_provider ON discovery_runs(provider, recorded_at)"),
         ]
         for idx_name, ddl in index_ddls:
             if idx_name not in existing_indexes:
@@ -550,6 +603,11 @@ def update_job(
     email_evidence: str | None = None,
     email_verify_error: str | None = None,
     email_send_allowed: bool | int | None = None,
+    cover_letter_text: str | None = None,
+    cover_letter_pdf_path: str | None = None,
+    resume_path: str | None = None,
+    application_answers_json: str | None = None,
+    prepared_at: str | None = None,
 ) -> None:
     fields: list[str] = ["updated_at = ?"]
     values: list[Any] = [_ist_now()]
@@ -598,6 +656,21 @@ def update_job(
     if email_send_allowed is not None:
         fields.append("email_send_allowed = ?")
         values.append(1 if email_send_allowed else 0)
+    if cover_letter_text is not None:
+        fields.append("cover_letter_text = ?")
+        values.append(cover_letter_text)
+    if cover_letter_pdf_path is not None:
+        fields.append("cover_letter_pdf_path = ?")
+        values.append(cover_letter_pdf_path)
+    if resume_path is not None:
+        fields.append("resume_path = ?")
+        values.append(resume_path)
+    if application_answers_json is not None:
+        fields.append("application_answers_json = ?")
+        values.append(application_answers_json)
+    if prepared_at is not None:
+        fields.append("prepared_at = ?")
+        values.append(prepared_at)
 
     values.append(job_id)
     with get_conn(db_path) as conn:
@@ -748,6 +821,7 @@ def upsert_company(
     last_error: str = "",
     retry_count: int | None = None,
     next_retry_at: str = "",
+    confidence: int | None = None,
 ) -> int | None:
     dom = (company_domain or "").strip().lower().removeprefix("www.")
     if not dom:
@@ -778,6 +852,7 @@ def upsert_company(
                     last_error = ?,
                     retry_count = COALESCE(?, retry_count),
                     next_retry_at = ?,
+                    confidence = COALESCE(?, confidence),
                     last_checked_at = ?
                 WHERE id = ?
                 """,
@@ -800,6 +875,7 @@ def upsert_company(
                     last_error,
                     retry_count,
                     next_retry_at,
+                    confidence,
                     now,
                     int(existing["id"]),
                 ),
@@ -811,16 +887,16 @@ def upsert_company(
                 company_domain, normalized_name, name, official_url, career_url,
                 ats_provider, ats_slug, location, city, company_size, is_mnc,
                 source, source_evidence, verified, verification_status, verification_reason,
-                last_success_at, last_error, retry_count, next_retry_at,
+                last_success_at, last_error, retry_count, next_retry_at, confidence,
                 first_discovered_at, last_checked_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 dom, normalized_name, name, official_url, career_url,
                 ats_provider, ats_slug, location, city, company_size or "UNKNOWN",
                 1 if is_mnc else 0, source, source_evidence, 1 if verified else 0,
                 eff_vstatus, verification_reason, last_success_at, last_error,
-                int(retry_count or 0), next_retry_at, now, now,
+                int(retry_count or 0), next_retry_at, int(confidence or 0), now, now,
             ),
         )
         return int(cur.lastrowid)
@@ -938,6 +1014,8 @@ def upsert_verified_vacancy(
     match_breakdown_json: str = "",
     match_explanation: str = "",
     published_at: str = "",
+    salary_text: str = "",
+    employment_type: str = "",
     duplicate_of_id: int | None = None,
 ) -> tuple[int, bool]:
     """Insert or idempotently update a discovered vacancy WITHOUT overwriting application history.
@@ -986,15 +1064,17 @@ def upsert_verified_vacancy(
                     experience_req = CASE WHEN ? != 'UNKNOWN' THEN ? ELSE experience_req END,
                     jd_text = CASE WHEN ? != '' THEN ? ELSE jd_text END,
                     company_size = CASE WHEN ? != 'UNKNOWN' THEN ? ELSE company_size END,
-                    verification_status = ?,
-                    verification_reason = ?,
-                    verification_evidence = ?,
-                    verification_confidence = ?,
+                    verification_status = CASE WHEN ? = 'DUPLICATE' AND verification_status IN ('VERIFIED_ACTIVE', 'VERIFIED_CLOSED', 'NEEDS_REVIEW', 'UNVERIFIED', 'INVALID_LISTING') THEN verification_status ELSE ? END,
+                    verification_reason = CASE WHEN ? = 'DUPLICATE' AND verification_status IN ('VERIFIED_ACTIVE', 'VERIFIED_CLOSED', 'NEEDS_REVIEW', 'UNVERIFIED', 'INVALID_LISTING') THEN verification_reason ELSE ? END,
+                    verification_evidence = CASE WHEN ? = 'DUPLICATE' AND verification_status IN ('VERIFIED_ACTIVE', 'VERIFIED_CLOSED', 'NEEDS_REVIEW', 'UNVERIFIED', 'INVALID_LISTING') THEN verification_evidence ELSE ? END,
+                    verification_confidence = CASE WHEN ? = 'DUPLICATE' AND verification_status IN ('VERIFIED_ACTIVE', 'VERIFIED_CLOSED', 'NEEDS_REVIEW', 'UNVERIFIED', 'INVALID_LISTING') THEN verification_confidence ELSE ? END,
                     match_score = COALESCE(?, match_score),
                     match_category = CASE WHEN ? != '' THEN ? ELSE match_category END,
                     match_breakdown_json = CASE WHEN ? != '' THEN ? ELSE match_breakdown_json END,
                     match_explanation = CASE WHEN ? != '' THEN ? ELSE match_explanation END,
                     published_at = CASE WHEN ? != '' THEN ? ELSE published_at END,
+                    salary_text = CASE WHEN ? != '' THEN ? ELSE salary_text END,
+                    employment_type = CASE WHEN ? != '' THEN ? ELSE employment_type END,
                     last_checked_at = ?,
                     updated_at = ?
                 WHERE id = ?
@@ -1014,15 +1094,17 @@ def upsert_verified_vacancy(
                     experience_req, experience_req,
                     jd_text, jd_text,
                     company_size, company_size,
-                    verification_status,
-                    verification_reason,
-                    verification_evidence,
-                    int(verification_confidence),
+                    verification_status, verification_status,
+                    verification_status, verification_reason,
+                    verification_status, verification_evidence,
+                    verification_status, int(verification_confidence),
                     match_score,
                     match_category, match_category,
                     match_breakdown_json, match_breakdown_json,
                     match_explanation, match_explanation,
                     published_at, published_at,
+                    salary_text.strip(), salary_text.strip(),
+                    employment_type.strip(), employment_type.strip(),
                     now,
                     now,
                     target_id,
@@ -1041,6 +1123,7 @@ def upsert_verified_vacancy(
                     verification_status, verification_reason, verification_evidence,
                     verification_confidence, last_checked_at, match_category,
                     match_breakdown_json, match_explanation, published_at,
+                    salary_text, employment_type,
                     created_at, updated_at
                 ) VALUES (
                     ?, ?, ?, ?, ?, ?, ?,
@@ -1051,6 +1134,7 @@ def upsert_verified_vacancy(
                     ?, ?, ?,
                     ?, ?, ?,
                     ?, ?, ?,
+                    ?, ?,
                     ?, ?
                 )
                 """,
@@ -1063,6 +1147,7 @@ def upsert_verified_vacancy(
                     verification_status, verification_reason, verification_evidence,
                     int(verification_confidence), now, match_category,
                     match_breakdown_json, match_explanation, published_at,
+                    salary_text.strip(), employment_type.strip(),
                     now, now,
                 ),
             )
@@ -1079,6 +1164,74 @@ def upsert_verified_vacancy(
     return job_id, is_new
 
 
+def _file_sha256_if_exists(path_str: str) -> str:
+    """Return hex SHA-256 digest when `path_str` points to a readable local file, else ''."""
+    p_str = str(path_str or "").strip()
+    if not p_str:
+        return ""
+    try:
+        p = Path(p_str)
+        if p.is_file():
+            return hashlib.sha256(p.read_bytes()).hexdigest()
+    except OSError:
+        return ""
+    return ""
+
+
+def compute_application_hash(
+    *,
+    channel: str = "",
+    target: str = "",
+    subject: str = "",
+    preview_text: str = "",
+    cover_letter: str = "",
+    resume_path: str = "",
+    answers_json: str = "",
+) -> str:
+    """Deterministic SHA-256 hash tying an explicit approval to the exact reviewed application artifacts."""
+    payload = json.dumps(
+        {
+            "channel": (channel or "").strip().upper(),
+            "target": (target or "").strip(),
+            "subject": (subject or "").strip(),
+            "preview_text": (preview_text or "").strip(),
+            "cover_letter": (cover_letter or "").strip(),
+            "resume_path": str(resume_path or "").strip(),
+            "resume_sha256": _file_sha256_if_exists(resume_path),
+            "answers_json": (answers_json or "").strip(),
+        },
+        sort_keys=True,
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def invalidate_stale_approvals(
+    db_path: Path,
+    job_id: int,
+    new_hash: str,
+    *,
+    reason: str = "Application content changed after review; re-approval required",
+) -> int:
+    """Cancel prior PENDING or APPROVED requests for `job_id` whose content_hash differs from `new_hash`."""
+    if not db_path.exists():
+        return 0
+    now = _ist_now()
+    with get_conn(db_path) as conn:
+        cur = conn.execute(
+            """
+            UPDATE approval_requests
+            SET status = 'CANCELLED', note = ?, decided_at = ?
+            WHERE job_id = ?
+              AND status IN ('PENDING', 'APPROVED')
+              AND content_hash != ''
+              AND content_hash != ?
+            """,
+            (reason.strip(), now, int(job_id), (new_hash or "").strip()),
+        )
+        return cur.rowcount
+
+
 def create_approval_request(
     db_path: Path,
     *,
@@ -1088,22 +1241,61 @@ def create_approval_request(
     subject: str = "",
     preview_text: str = "",
     note: str = "",
+    content_hash: str = "",
+    resume_path: str = "",
+    cover_letter: str = "",
+    answers_json: str = "",
 ) -> int:
-    """Create or reuse a PENDING approval request for a job before any real send/submit."""
+    """Create or reuse a PENDING approval request bound to `content_hash`.
+
+    If resume, cover letter, answers, or message change later, prior approvals for that job
+    are invalidated before creating the new PENDING request.
+    """
     now = _ist_now()
+    eff_hash = content_hash.strip() or compute_application_hash(
+        channel=channel,
+        target=target,
+        subject=subject,
+        preview_text=preview_text,
+        cover_letter=cover_letter,
+        resume_path=resume_path,
+        answers_json=answers_json,
+    )
     with get_conn(db_path) as conn:
         existing = conn.execute(
-            "SELECT id FROM approval_requests WHERE job_id = ? AND status = 'PENDING' ORDER BY id DESC LIMIT 1",
+            "SELECT id, content_hash FROM approval_requests WHERE job_id = ? AND status = 'PENDING' ORDER BY id DESC LIMIT 1",
             (int(job_id),),
         ).fetchone()
-        if existing:
+        if existing and (not existing["content_hash"] or existing["content_hash"] == eff_hash):
             return int(existing["id"])
+        conn.execute(
+            """
+            UPDATE approval_requests
+            SET status = 'CANCELLED', note = 'Superseded by updated application draft', decided_at = ?
+            WHERE job_id = ? AND status IN ('PENDING', 'APPROVED') AND content_hash != ?
+            """,
+            (now, int(job_id), eff_hash),
+        )
         cur = conn.execute(
             """
-            INSERT INTO approval_requests (job_id, channel, target, subject, preview_text, status, note, created_at)
-            VALUES (?, ?, ?, ?, ?, 'PENDING', ?, ?)
+            INSERT INTO approval_requests (
+                job_id, channel, target, subject, preview_text, status, note, created_at,
+                content_hash, resume_path, cover_letter, answers_json
+            ) VALUES (?, ?, ?, ?, ?, 'PENDING', ?, ?, ?, ?, ?, ?)
             """,
-            (int(job_id), channel.strip(), target.strip(), subject.strip(), preview_text.strip(), note.strip(), now),
+            (
+                int(job_id),
+                channel.strip(),
+                target.strip(),
+                subject.strip(),
+                preview_text.strip(),
+                note.strip(),
+                now,
+                eff_hash,
+                str(resume_path or "").strip(),
+                cover_letter.strip(),
+                answers_json.strip(),
+            ),
         )
         return int(cur.lastrowid)
 
@@ -1126,16 +1318,113 @@ def decide_approval_request(
         return cur.rowcount > 0
 
 
-def is_job_approved(db_path: Path, job_id: int) -> bool:
-    """Return True ONLY if an explicit APPROVED approval_request exists for `job_id`."""
+def is_job_approved(db_path: Path, job_id: int, *, expected_hash: str = "") -> bool:
+    """Return True ONLY if an explicit APPROVED approval_request matches `expected_hash` (when supplied)."""
     if not db_path.exists():
         return False
     with get_conn(db_path) as conn:
         row = conn.execute(
-            "SELECT 1 FROM approval_requests WHERE job_id = ? AND status = 'APPROVED' LIMIT 1",
+            "SELECT content_hash FROM approval_requests WHERE job_id = ? AND status = 'APPROVED' ORDER BY id DESC LIMIT 1",
             (int(job_id),),
         ).fetchone()
-        return row is not None
+        if row is None:
+            return False
+        if expected_hash:
+            stored = str(row["content_hash"] or "").strip()
+            if not stored or stored != expected_hash.strip():
+                return False
+        return True
+
+
+def record_discovery_run(
+    db_path: Path,
+    *,
+    provider: str,
+    companies_scanned: int = 0,
+    listings_discovered: int = 0,
+    details_fetched: int = 0,
+    active_verified: int = 0,
+    flutter_verified: int = 0,
+    fresher_count: int = 0,
+    india_remote_count: int = 0,
+    duplicates: int = 0,
+    filtered_irrelevant: int = 0,
+    errors_count: int = 0,
+    error_sample: str = "",
+    duration_sec: float = 0.0,
+) -> None:
+    now = _ist_now()
+    with get_conn(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO discovery_runs (
+                provider, companies_scanned, listings_discovered, details_fetched,
+                active_verified, flutter_verified, fresher_count, india_remote_count,
+                duplicates, filtered_irrelevant, errors_count, error_sample, duration_sec, recorded_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                provider.strip(),
+                int(companies_scanned),
+                int(listings_discovered),
+                int(details_fetched),
+                int(active_verified),
+                int(flutter_verified),
+                int(fresher_count),
+                int(india_remote_count),
+                int(duplicates),
+                int(filtered_irrelevant),
+                int(errors_count),
+                (error_sample or "")[:400],
+                round(float(duration_sec), 2),
+                now,
+            ),
+        )
+
+
+def get_discovery_health(db_path: Path) -> dict[str, Any]:
+    if not db_path.exists():
+        return {"providers": [], "missing_fields": {}}
+    with get_conn(db_path) as conn:
+        tables = {r["name"] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        providers_out: list[dict[str, Any]] = []
+        if "discovery_runs" in tables:
+            for r in conn.execute(
+                """
+                SELECT provider,
+                       COUNT(*) AS runs_count,
+                       MAX(recorded_at) AS last_run_at,
+                       SUM(companies_scanned) AS companies_scanned,
+                       SUM(listings_discovered) AS listings_discovered,
+                       SUM(details_fetched) AS details_fetched,
+                       SUM(active_verified) AS active_verified,
+                       SUM(flutter_verified) AS flutter_verified,
+                       SUM(fresher_count) AS fresher_count,
+                       SUM(india_remote_count) AS india_remote_count,
+                       SUM(duplicates) AS duplicates,
+                       SUM(filtered_irrelevant) AS filtered_irrelevant,
+                       SUM(errors_count) AS errors_count,
+                       ROUND(AVG(duration_sec), 2) AS avg_duration_sec
+                FROM discovery_runs
+                GROUP BY provider
+                ORDER BY last_run_at DESC
+                """
+            ).fetchall():
+                providers_out.append(dict(r))
+        missing = {}
+        if "jobs" in tables:
+            row = conn.execute(
+                """
+                SELECT COUNT(*) AS total,
+                       SUM(CASE WHEN COALESCE(company,'')='' THEN 1 ELSE 0 END) AS missing_company,
+                       SUM(CASE WHEN COALESCE(jd_text,'')='' THEN 1 ELSE 0 END) AS missing_jd,
+                       SUM(CASE WHEN COALESCE(application_url,'')='' THEN 1 ELSE 0 END) AS missing_apply_url,
+                       SUM(CASE WHEN COALESCE(verification_status,'')='' THEN 1 ELSE 0 END) AS missing_verification
+                FROM jobs
+                """
+            ).fetchone()
+            missing = dict(row) if row else {}
+        return {"providers": providers_out, "missing_fields": missing}
 
 
 def mark_approval_executed(db_path: Path, job_id: int) -> None:
@@ -1144,6 +1433,34 @@ def mark_approval_executed(db_path: Path, job_id: int) -> None:
             "UPDATE approval_requests SET status = 'EXECUTED' WHERE job_id = ? AND status = 'APPROVED'",
             (int(job_id),),
         )
+
+
+def cancel_approval_request(db_path: Path, request_id: int, *, note: str = "Cancelled by user") -> bool:
+    """Cancel a PENDING approval request without modifying job application history."""
+    now = _ist_now()
+    with get_conn(db_path) as conn:
+        cur = conn.execute(
+            "UPDATE approval_requests SET status = 'CANCELLED', note = ?, decided_at = ? WHERE id = ? AND status = 'PENDING'",
+            (note.strip(), now, int(request_id)),
+        )
+        return cur.rowcount > 0
+
+
+def list_approval_requests(db_path: Path, *, status: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
+    if not db_path.exists():
+        return []
+    with get_conn(db_path) as conn:
+        if status:
+            rows = conn.execute(
+                "SELECT * FROM approval_requests WHERE status = ? ORDER BY id DESC LIMIT ?",
+                (status.strip().upper(), int(limit)),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM approval_requests ORDER BY id DESC LIMIT ?",
+                (int(limit),),
+            ).fetchall()
+        return [dict(r) for r in rows]
 
 
 def record_gmail_event(

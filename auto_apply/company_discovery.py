@@ -82,6 +82,7 @@ USER_AGENT = (
 MAPS_QUERIES = [
     "Flutter app development company",
     "Mobile app development company",
+    "Software development company",
 ]
 
 MAPS_CITIES = [
@@ -97,6 +98,102 @@ MAPS_CITIES = [
     "Surat",
     "Indore",
 ]
+
+AGGREGATOR_OR_DIRECTORY_DOMAINS = (
+    "topappdevelopmentcompanies.com",
+    "appdevelopmentcompanies.co",
+    "clutch.co",
+    "goodfirms.co",
+    "designrush.com",
+    "upcity.com",
+    "sortlist.com",
+    "techbehemoths.com",
+    "justdial.com",
+    "sulekha.com",
+    "indiamart.com",
+    "ambitionbox.com",
+    "glassdoor.com",
+    "glassdoor.co.in",
+    "indeed.com",
+    "indeed.co.in",
+    "simplyhired.co.in",
+    "naukri.com",
+    "linkedin.com",
+    "foundit.in",
+    "shine.com",
+    "bit.ly",
+    "tinyurl.com",
+    "about.google",
+    "google.com",
+    "facebook.com",
+    "instagram.com",
+    "youtube.com",
+)
+NON_CAREER_PATH_MARKERS = (
+    "/blog",
+    "/blogs",
+    "/article",
+    "/articles",
+    "/news",
+    "/case-stud",
+    "/portfolio",
+    "/services",
+    "/service/",
+    "/industry-expertise",
+    "/ai-development-company",
+    "/mobile-app-development",
+    "/hire-",
+    "/pricing",
+    "/wp-content",
+)
+VALID_CAREER_PATH_KEYWORDS = ("career", "careers", "job", "jobs", "opening", "openings", "join-us", "joinus", "hiring", "vacancy", "vacancies")
+
+
+def is_rejected_company_url(url: str) -> bool:
+    """Reject aggregators, directories, URL shorteners, and social/article URLs."""
+    raw = (url or "").strip()
+    if not raw.startswith(("http://", "https://")):
+        return True
+    parsed = urllib.parse.urlparse(raw)
+    host = (parsed.netloc or "").lower().split(":")[0].removeprefix("www.")
+    if not host or "." not in host:
+        return True
+    if any(host == d or host.endswith(f".{d}") for d in AGGREGATOR_OR_DIRECTORY_DOMAINS):
+        return True
+    path = (parsed.path or "").lower()
+    if any(m in path for m in NON_CAREER_PATH_MARKERS):
+        return True
+    return False
+
+
+def _is_valid_career_link(url: str, official_domain: str) -> bool:
+    """Return True only if `url` points to a real career page (same domain or known ATS) and NOT a blog/service page."""
+    raw = (url or "").strip()
+    if is_rejected_company_url(raw):
+        return False
+    parsed = urllib.parse.urlparse(raw)
+    host = (parsed.netloc or "").lower().split(":")[0].removeprefix("www.")
+    path = (parsed.path or "").lower().strip("/")
+    from discovery_providers import detect_ats_from_url
+
+    ats, _slug = detect_ats_from_url(raw)
+    if ats:
+        return True
+    if official_domain and host != official_domain and not host.endswith(f".{official_domain}"):
+        return False
+    if not path:
+        return False
+    return any(k in path for k in VALID_CAREER_PATH_KEYWORDS)
+
+
+def _clean_maps_company_name(raw_name: str, domain: str) -> str:
+    s = (raw_name or "").strip()
+    s = re.sub(r"^(?:Visit|Website)\s+", "", s, flags=re.IGNORECASE).strip()
+    s = re.sub(r"'s\s+website\s*$", "", s, flags=re.IGNORECASE).strip()
+    s = re.sub(r"\s*[-–|].*$", "", s).strip() if len(s) > 45 else s
+    if not s or s.isdigit() or len(s) < 2 or s.lower() in ("website", "home", "directions"):
+        return domain.split(".")[0].replace("-", " ").title() if domain else "Unknown Company"
+    return s[:100]
 
 
 def _pick_best_email(emails: list[str]) -> str:
@@ -127,15 +224,24 @@ def _crawl_company_site(
     city: str = "",
     require_flutter: bool = True,
 ) -> dict[str, str] | None:
-    if not website.startswith("http"):
+    if is_rejected_company_url(website):
         return None
     headers = {"User-Agent": USER_AGENT}
-    base = website.rstrip("/")
-    candidate_pages = [base, f"{base}/careers", f"{base}/jobs", f"{base}/contact", f"{base}/contact-us"]
+    parsed_site = urllib.parse.urlparse(website)
+    official_url = f"{parsed_site.scheme}://{parsed_site.netloc}"
+    official_domain = (parsed_site.netloc or "").lower().removeprefix("www.")
+    clean_company = _clean_maps_company_name(company, official_domain)
+    base = official_url.rstrip("/")
+    candidate_pages = [base, f"{base}/careers", f"{base}/career", f"{base}/jobs", f"{base}/openings", f"{base}/contact", f"{base}/contact-us"]
 
     found_emails: list[str] = []
-    career_url = base
+    career_url = ""
+    ats_provider = ""
+    ats_slug = ""
+    has_jsonld = False
     has_flutter_mention = False
+
+    from discovery_providers import detect_ats_from_url
 
     try:
         with httpx.Client(headers=headers, timeout=8.0, follow_redirects=True) as client:
@@ -144,23 +250,38 @@ def _crawl_company_site(
                     resp = client.get(page_url)
                     if resp.status_code >= 400 or "text/html" not in resp.headers.get("content-type", ""):
                         continue
+                    final_url = str(resp.url)
                     html = resp.text
-                    found_emails.extend(e for e, _ev in extract_emails_from_html(html, source_url=str(resp.url)))
+                    found_emails.extend(e for e, _ev in extract_emails_from_html(html, source_url=final_url))
 
                     soup = BeautifulSoup(html, "html.parser")
-                    if any(k in page_url for k in ("/careers", "/jobs")):
-                        career_url = str(resp.url)
+                    if 'application/ld+json' in html.lower() and '"jobposting"' in html.lower().replace(" ", ""):
+                        has_jsonld = True
+                    det_ats, det_slug = detect_ats_from_url(final_url)
+                    if det_ats:
+                        ats_provider, ats_slug = det_ats, det_slug
+                        career_url = final_url
+
+                    if any(k in page_url for k in ("/career", "/jobs", "/openings")):
+                        if _is_valid_career_link(final_url, official_domain) and not career_url:
+                            career_url = final_url
                         if FLUTTER_RE.search(soup.get_text(" ", strip=True)):
                             has_flutter_mention = True
                     else:
                         for a in soup.select("a[href]"):
-                            href = a.get("href", "")
+                            href = (a.get("href") or "").strip()
+                            if not href or href.startswith(("mailto:", "javascript:", "#")):
+                                continue
+                            full = urllib.parse.urljoin(final_url, href)
+                            a_ats, a_slug = detect_ats_from_url(full)
+                            if a_ats:
+                                ats_provider, ats_slug = a_ats, a_slug
+                                career_url = full
+                                break
                             text = a.get_text(" ", strip=True).lower()
-                            if any(k in href.lower() or k in text for k in ("career", "jobs", "hiring", "join us")):
-                                full = urllib.parse.urljoin(str(resp.url), href)
-                                if full.startswith("http"):
+                            if any(k in href.lower() or k in text for k in ("career", "jobs", "opening", "join us")) and _is_valid_career_link(full, official_domain):
+                                if not career_url:
                                     career_url = full
-                                    break
 
                     for a in soup.select("a[href^='mailto:']"):
                         mailto = urllib.parse.unquote(a.get("href", "").replace("mailto:", "").split("?")[0]).strip()
@@ -173,18 +294,38 @@ def _crawl_company_site(
         logger.debug("Company crawl client error on %s: %s", website, exc)
         return None
 
-    if require_flutter and not has_flutter_mention:
-        logger.debug("Skipping %s (%s): no Flutter/Dart mention on careers/jobs page", company, career_url)
+    if require_flutter and not (has_flutter_mention or ats_provider):
+        logger.debug("Skipping %s (%s): no genuine career-page Flutter/Dart mention or ATS board", clean_company, official_url)
         return None
 
     hr_email = _pick_best_email(found_emails)
-    if not hr_email and career_url == base:
+    if not hr_email and not career_url:
         return None
+
+    confidence = 30
+    vstatus = "UNVERIFIED"
+    if ats_provider and ats_slug:
+        confidence, vstatus = 90, "VERIFIED"
+    elif has_jsonld and career_url:
+        confidence, vstatus = 85, "VERIFIED"
+    elif career_url:
+        confidence, vstatus = 55, "NEEDS_REVIEW"
+    elif hr_email:
+        confidence, vstatus = 45, "NEEDS_REVIEW"
 
     tier = 1 if any(k in city.lower() for k in ("ahmedabad", "gandhinagar", "gift")) else 2
     return {
-        "url": career_url,
-        "company": company,
+        "url": career_url or official_url,
+        "official_url": official_url,
+        "career_url": career_url,
+        "company_domain": official_domain,
+        "company": clean_company,
+        "city": city,
+        "ats_provider": ats_provider,
+        "ats_slug": ats_slug,
+        "confidence": str(confidence),
+        "verification_status": vstatus,
+        "source_evidence": f"gmaps:{city};url={career_url or official_url}",
         "role": "Flutter / Mobile App Developer",
         "source": "google_maps",
         "hr_email": hr_email,

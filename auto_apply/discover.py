@@ -46,7 +46,8 @@ JOB_BOARD_DOMAINS = (
 
 BLOCKED_EMAIL_PREFIXES = ("info@", "admin@", "sales@", "noreply@", "no-reply@", "support@")
 SENIOR_ROLE_RE = re.compile(
-    r"\b(senior|sr\.?|lead|architect|principal|staff|manager|head|4\+|5\+|6\+|7\+|8\+)\b",
+    r"\b(senior|sr\.?|lead|architect|principal|staff|manager|head|3\+|4\+|5\+|6\+|7\+|8\+|"
+    r"2\s*(?:y|yrs?|years?)?\s*(?:-|to|\+)\s*[3-9]\s*(?:y|yrs?|years?))\b",
     re.IGNORECASE,
 )
 MOBILE_ROLE_KEYWORDS = (
@@ -58,6 +59,17 @@ MOBILE_ROLE_KEYWORDS = (
     "cross platform",
     "firebase",
     "react native",
+)
+FRESHER_PRIORITY_ROLES: tuple[str, ...] = (
+    "Flutter Developer",
+    "Junior Flutter Developer",
+    "Flutter Intern",
+    "Fresher Flutter Developer",
+    "Dart Developer",
+    "Mobile App Developer",
+    "Android Developer",
+    "Trainee Software Developer",
+    "Junior Software Developer",
 )
 
 
@@ -132,152 +144,413 @@ def _load_applied_companies(tracker_path: Path) -> set[str]:
     return applied
 
 
+def _find_excel_header_map(rows_iter) -> tuple[int, dict[str, int]]:
+    """Scan initial rows for explicit header names (Company Name, Website Link, Email, Location, etc.)."""
+    for idx, raw_row in enumerate(rows_iter):
+        if idx > 30:
+            break
+        cells = [str(c).strip().lower() if c is not None else "" for c in raw_row]
+        if not any(cells):
+            continue
+        col_map: dict[str, int] = {}
+        for ci, h in enumerate(cells):
+            if not h:
+                continue
+            if any(k in h for k in ("company", "organization", "organisation", "employer")) and "company" not in col_map:
+                col_map["company"] = ci
+            elif any(k in h for k in ("website", "web site", "site", "url", "link", "domain")) and "website" not in col_map:
+                col_map["website"] = ci
+            elif any(k in h for k in ("career", "opening", "jobs url")) and "career" not in col_map:
+                col_map["career"] = ci
+            elif any(k in h for k in ("email", "e-mail", "mail")) and "email" not in col_map:
+                col_map["email"] = ci
+            elif any(k in h for k in ("location", "city", "headquarter", "hq", "state")) and "location" not in col_map:
+                col_map["location"] = ci
+            elif any(k in h for k in ("role", "title", "position")) and "role" not in col_map:
+                col_map["role"] = ci
+        if "company" in col_map and any(k in col_map for k in ("website", "career", "email")):
+            return idx, col_map
+    return -1, {}
+
+
 def _extract_excel_leads(settings: Settings, applied_companies: set[str]) -> list[dict[str, str]]:
+    """Header-aware, deduplicated extraction from COMPANIES_XLSX_PATH (never treats S.No/IDs as companies)."""
+    from company_discovery import is_rejected_company_url
+    from job_verifier import extract_domain, normalize_company_name
+
     leads: list[dict[str, str]] = []
     if not settings.companies_xlsx_path.exists():
         logger.warning("Companies Excel not found: %s", settings.companies_xlsx_path)
         return leads
 
     wb = openpyxl.load_workbook(settings.companies_xlsx_path, read_only=True, data_only=True)
-    ws = wb[wb.sheetnames[0]]
-    for row in ws.iter_rows(values_only=True):
-        cells = [str(c).strip() for c in row if c is not None and str(c).strip()]
-        if not cells:
-            continue
-        row_text = " ".join(cells)
-        if "400 +" in row_text or "SERVICE BASED" in row_text.upper():
-            continue
+    seen_keys: set[str] = set()
+    try:
+        for sheet_name in wb.sheetnames:
+            ws = wb[sheet_name]
+            all_rows = list(ws.iter_rows(values_only=True))
+            if not all_rows:
+                continue
+            header_idx, col_map = _find_excel_header_map(all_rows)
+            start_idx = header_idx + 1 if header_idx >= 0 else 0
 
-        company = cells[0]
-        if company.lower() in applied_companies:
-            continue
+            for raw_row in all_rows[start_idx:]:
+                row_vals = [str(c).strip() if c is not None else "" for c in raw_row]
+                if not any(row_vals):
+                    continue
+                row_text = " ".join(v for v in row_vals if v)
+                low_text = row_text.lower()
+                if "400 +" in low_text or "service based" in low_text or low_text.startswith("follow @"):
+                    continue
 
-        urls = [c for c in cells if c.startswith("http://") or c.startswith("https://")]
-        emails = EMAIL_RE.findall(row_text)
-        valid_emails = [e for e in emails if not e.strip().lower().startswith(BLOCKED_EMAIL_PREFIXES)]
-        hr_email = valid_emails[0] if valid_emails else ""
-        web_url = urls[0] if urls else ""
-        if web_url and is_non_application_url(web_url):
-            web_url = ""
-        url = web_url if web_url else (f"mailto:{hr_email}" if hr_email else "")
+                if header_idx >= 0:
+                    company = row_vals[col_map["company"]].strip() if col_map["company"] < len(row_vals) else ""
+                    web_url = row_vals[col_map["website"]].strip() if "website" in col_map and col_map["website"] < len(row_vals) else ""
+                    career_url = row_vals[col_map["career"]].strip() if "career" in col_map and col_map["career"] < len(row_vals) else ""
+                    email_cell = row_vals[col_map["email"]].strip() if "email" in col_map and col_map["email"] < len(row_vals) else ""
+                    location = row_vals[col_map["location"]].strip() if "location" in col_map and col_map["location"] < len(row_vals) else ""
+                else:
+                    # Positional fallback skipping leading serial/ID integers
+                    non_empty = [v for v in row_vals if v]
+                    idx_first = 1 if (len(non_empty) >= 2 and non_empty[0].isdigit()) else 0
+                    company = non_empty[idx_first] if idx_first < len(non_empty) else ""
+                    urls = [v for v in non_empty if v.startswith(("http://", "https://"))]
+                    web_url = urls[0] if urls else ""
+                    career_url = ""
+                    email_cell = ""
+                    location = ""
 
-        if url:
-            leads.append(
-                {
-                    "url": url,
-                    "company": company,
-                    "role": "Flutter / Mobile App Developer",
-                    "source": "companies_xlsx",
-                    "hr_email": hr_email,
-                    "priority_tier": classify_priority_tier(url, company, row_text),
-                    "role_family": "flutter",
-                }
-            )
-    wb.close()
+                # Reject numeric S.No, header echoes, or empty company names
+                if not company or company.isdigit() or len(company) < 2 or company.lower() in ("s. no.", "s.no", "company name", "company"):
+                    continue
+                if company.lower() in applied_companies:
+                    continue
+
+                if web_url and not web_url.startswith(("http://", "https://")) and "." in web_url and "@" not in web_url:
+                    web_url = f"https://{web_url.lstrip('/')}"
+                target_url = career_url if career_url.startswith(("http://", "https://")) else web_url
+                if target_url and (is_non_application_url(target_url) or is_rejected_company_url(target_url)):
+                    target_url = ""
+
+                emails = EMAIL_RE.findall(f"{email_cell} {row_text}")
+                valid_emails = [e for e in emails if not e.strip().lower().startswith(BLOCKED_EMAIL_PREFIXES)]
+                hr_email = valid_emails[0] if valid_emails else ""
+                url = target_url if target_url else (f"mailto:{hr_email}" if hr_email else "")
+                if not url:
+                    continue
+
+                dom = extract_domain(url) or normalize_company_name(company)
+                if not dom or dom in seen_keys:
+                    continue
+                seen_keys.add(dom)
+
+                leads.append(
+                    {
+                        "url": url,
+                        "official_url": web_url if web_url.startswith(("http://", "https://")) else "",
+                        "career_url": career_url if career_url.startswith(("http://", "https://")) else "",
+                        "company_domain": extract_domain(web_url or url),
+                        "company": company,
+                        "location": location,
+                        "role": "Flutter / Mobile App Developer",
+                        "source": "companies_xlsx",
+                        "hr_email": hr_email,
+                        "priority_tier": classify_priority_tier(url, company, f"{location} {row_text}"),
+                        "role_family": "flutter",
+                    }
+                )
+    finally:
+        wb.close()
     return leads
 
 
-def _scrape_public_boards(roles: Iterable[str], locations: Iterable[str]) -> list[dict[str, str]]:
-    discovered: list[dict[str, str]] = []
-    queries = [(r, loc) for r in list(roles)[:7] for loc in list(locations)[:6]]
+def sync_excel_companies_to_registry(settings: Settings) -> dict[str, int]:
+    """Seed clean, deduplicated companies from Excel into the `companies` table without adding fake jobs."""
+    from company_registry import KNOWN_MNC_DOMAINS, clean_registry_company_name
+    from db import init_db, upsert_company
+    from job_verifier import extract_domain, normalize_company_name
 
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
-        context = browser.new_context(
-            user_agent=USER_AGENT,
-            viewport={"width": 1366, "height": 768},
+    init_db(settings.db_path)
+    applied = _load_applied_companies(settings.tracker_xlsx_path)
+    leads = _extract_excel_leads(settings, applied)
+    stats = {"extracted": len(leads), "upserted": 0, "skipped_no_domain": 0}
+    for item in leads:
+        site = item.get("official_url") or item.get("url") or ""
+        dom = item.get("company_domain") or extract_domain(site)
+        if not dom or not site.startswith("http"):
+            stats["skipped_no_domain"] += 1
+            continue
+        clean_name, _suspect = clean_registry_company_name(item["company"], dom)
+        is_mnc = any(dom == m or dom.endswith(f".{m}") for m in KNOWN_MNC_DOMAINS)
+        upsert_company(
+            settings.db_path,
+            company_domain=dom,
+            normalized_name=normalize_company_name(clean_name),
+            name=clean_name,
+            official_url=site,
+            career_url=item.get("career_url") or "",
+            location=item.get("location") or "",
+            company_size="MNC_ENTERPRISE" if is_mnc else "UNKNOWN",
+            is_mnc=is_mnc,
+            source="companies_xlsx",
+            source_evidence=f"excel_header_sync:{settings.companies_xlsx_path.name}",
+            verified=False,
+            verification_status="UNVERIFIED",
+            verification_reason="Extracted cleanly via header-aware Excel parser; pending career/ATS probe",
+            confidence=35,
         )
-        page = context.new_page()
+        stats["upserted"] += 1
+    return stats
 
-        for role, loc in queries:
-            q_role = urllib.parse.quote_plus(role)
-            q_loc = urllib.parse.quote_plus(loc)
-            board_urls = [
-                ("indeed_in", f"https://in.indeed.com/jobs?q={q_role}&l={q_loc}&fromage=3"),
-                ("simplyhired_in", f"https://www.simplyhired.co.in/search?q={q_role}&l={q_loc}"),
-                (
-                    "naukri",
-                    f"https://www.naukri.com/{role.lower().replace(' ', '-')}-jobs-in-{loc.lower().replace(' ', '-')}",
-                ),
-            ]
 
-            for source, url in board_urls:
-                try:
-                    page.goto(url, wait_until="domcontentloaded", timeout=20000)
-                    page.wait_for_timeout(1000)
-                    html = page.content()
-                    soup = BeautifulSoup(html, "html.parser")
+def build_search_queries(
+    roles: Iterable[str],
+    locations: Iterable[str],
+    *,
+    config: dict | None = None,
+) -> list[tuple[str, str]]:
+    """Build prioritized (role, location) search pairs without slicing off target locations.
 
-                    for a in soup.select("a[href]"):
-                        href = a.get("href", "").strip()
-                        title = a.get_text(" ", strip=True)
-                        if not href or not title or len(title) < 4:
-                            continue
-                        lower_t = title.lower()
-                        if not any(k in lower_t for k in MOBILE_ROLE_KEYWORDS):
-                            continue
-                        if is_senior_role(title):
-                            continue
-                        full_url = urllib.parse.urljoin(url, href)
-                        if not full_url.startswith("http"):
-                            continue
-                        # Keep only actual job posting URLs, skip search/category/pagination links
-                        if source == "simplyhired_in" and "/job/" not in full_url:
-                            continue
-                        if source == "indeed_in" and not any(x in full_url for x in ("/viewjob", "/rc/clk", "jk=")):
-                            continue
-                        if source == "naukri" and "/job-listings-" not in full_url:
-                            continue
-                        discovered.append(
-                            {
-                                "url": full_url,
-                                "company": "",
-                                "role": title[:120],
-                                "source": source,
-                                "hr_email": "",
-                                "priority_tier": classify_priority_tier(full_url, "", f"{loc} {title}"),
-                                "role_family": classify_role_family(title),
-                            }
-                        )
-                except Exception as exc:
-                    logger.warning("Discovery failed for %s (%s): %s", source, url, exc)
+    Always places Ahmedabad, Gandhinagar, and Remote (when India-remote is enabled) first,
+    and preserves all remaining configured locations.
+    """
+    from config import DISCOVERY_CONFIG
 
-        browser.close()
+    cfg = config or DISCOVERY_CONFIG
+    include_remote = bool(cfg.get("include_india_remote", True))
+
+    ordered_roles: list[str] = []
+    seen_roles: set[str] = set()
+    for r in (*FRESHER_PRIORITY_ROLES, *roles):
+        clean_r = (r or "").strip()
+        if not clean_r or is_senior_role(clean_r):
+            continue
+        low = clean_r.lower()
+        if low not in seen_roles:
+            seen_roles.add(low)
+            ordered_roles.append(clean_r)
+
+    priority_locs = ["Ahmedabad", "Gandhinagar"]
+    if include_remote:
+        priority_locs.extend(["Remote", "India"])
+
+    ordered_locs: list[str] = []
+    seen_locs: set[str] = set()
+    for loc in (*priority_locs, *locations):
+        clean_l = (loc or "").strip()
+        if not clean_l:
+            continue
+        if not include_remote and "remote" in clean_l.lower():
+            continue
+        low = clean_l.lower()
+        if low not in seen_locs:
+            seen_locs.add(low)
+            ordered_locs.append(clean_l)
+
+    priority_loc_set = {"ahmedabad", "gandhinagar", "remote", "worldwide remote"}
+    queries: list[tuple[str, str]] = []
+    seen_pairs: set[tuple[str, str]] = set()
+    core_roles = ordered_roles[:4] or ["Flutter Developer"]
+
+    # Full role coverage for priority locations (Ahmedabad, Gandhinagar, Remote)
+    for loc in ordered_locs:
+        if loc.lower() in priority_loc_set:
+            for role in ordered_roles:
+                pair = (role, loc)
+                if (role.lower(), loc.lower()) not in seen_pairs:
+                    seen_pairs.add((role.lower(), loc.lower()))
+                    queries.append(pair)
+
+    # Fresher/Flutter role coverage across all remaining configured locations (no [:6] truncation)
+    for loc in ordered_locs:
+        if loc.lower() not in priority_loc_set:
+            for role in core_roles:
+                pair = (role, loc)
+                if (role.lower(), loc.lower()) not in seen_pairs:
+                    seen_pairs.add((role.lower(), loc.lower()))
+                    queries.append(pair)
+
+    return queries
+
+
+def _scrape_public_boards(
+    roles: Iterable[str],
+    locations: Iterable[str],
+    *,
+    include_blocked_boards: bool = False,
+) -> list[dict[str, str]]:
+    """Query public job boards with full priority location coverage and SimplyHired detail extraction."""
+    from discovery_providers import SimplyHiredProvider
+
+    queries = build_search_queries(roles, locations)
+    vacs, stats = SimplyHiredProvider(queries).discover()
+    if stats.errors:
+        logger.debug("SimplyHired discovery notes: %s", stats.errors[:5])
+
+    discovered: list[dict[str, str]] = []
+    for vac in vacs:
+        if is_senior_role(vac.title):
+            continue
+        discovered.append(
+            {
+                "url": vac.listing_url,
+                "company": vac.company,
+                "role": vac.title[:120],
+                "source": vac.source,
+                "hr_email": vac.hr_email,
+                "location": vac.location,
+                "description": vac.description,
+                "published_at": vac.published_at,
+                "workplace_type": vac.workplace_type,
+                "priority_tier": classify_priority_tier(vac.listing_url, vac.company, f"{vac.location} {vac.title}"),
+                "role_family": classify_role_family(vac.title),
+                "_vacancy": vac,
+            }
+        )
+
+    if include_blocked_boards:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            context = browser.new_context(user_agent=USER_AGENT, viewport={"width": 1366, "height": 768})
+            page = context.new_page()
+            for role, loc in queries[:4]:
+                q_role = urllib.parse.quote_plus(role)
+                q_loc = urllib.parse.quote_plus(loc)
+                for source, url in (
+                    ("indeed_in", f"https://in.indeed.com/jobs?q={q_role}&l={q_loc}&fromage=3"),
+                    ("naukri", f"https://www.naukri.com/{role.lower().replace(' ', '-')}-jobs-in-{loc.lower().replace(' ', '-')}"),
+                ):
+                    try:
+                        page.goto(url, wait_until="domcontentloaded", timeout=15000)
+                        soup = BeautifulSoup(page.content(), "html.parser")
+                        for a in soup.select("a[href]"):
+                            href = a.get("href", "").strip()
+                            title = a.get_text(" ", strip=True)
+                            if not href or not title or len(title) < 4 or is_senior_role(title):
+                                continue
+                            if not any(k in title.lower() for k in MOBILE_ROLE_KEYWORDS):
+                                continue
+                            full_url = urllib.parse.urljoin(url, href)
+                            if source == "indeed_in" and not any(x in full_url for x in ("/viewjob", "/rc/clk", "jk=")):
+                                continue
+                            if source == "naukri" and "/job-listings-" not in full_url:
+                                continue
+                            discovered.append(
+                                {
+                                    "url": full_url,
+                                    "company": "",
+                                    "role": title[:120],
+                                    "source": source,
+                                    "hr_email": "",
+                                    "priority_tier": classify_priority_tier(full_url, "", f"{loc} {title}"),
+                                    "role_family": classify_role_family(title),
+                                }
+                            )
+                    except Exception as exc:
+                        logger.warning("Discovery failed for %s (%s): %s", source, url, exc)
+            browser.close()
+
     return discovered
 
 
-def run_discovery(settings: Settings, max_new: int = 150) -> int:
-    applied_companies = _load_applied_companies(settings.tracker_xlsx_path)
-    board_jobs = _scrape_public_boards(settings.target_roles, settings.target_locations)
-    maps_companies = discover_google_maps_companies(max_companies=40)
-    excel_leads = _extract_excel_leads(settings, applied_companies)
+def discover_simplyhired_vacancies(
+    settings: Settings,
+    *,
+    queries: list[tuple[str, str]] | None = None,
+    max_details: int = 80,
+    exclude_irrelevant: bool = True,
+    client=None,
+) -> dict:
+    """Fetch SimplyHired search + full detail pages and run central verification & matching."""
+    import time
+    from config import DISCOVERY_CONFIG
+    from db import record_discovery_run
+    from discovery_providers import SimplyHiredProvider
 
-    # Interleave Google Maps companies, board jobs, and Excel HR email leads
-    candidates: list[dict[str, str]] = []
-    candidates.extend(maps_companies[: max_new // 3])
-    candidates.extend(board_jobs[: max_new // 3])
-    candidates.extend(excel_leads[: max_new - len(candidates)])
-    if len(candidates) < max_new:
-        remaining = max_new - len(candidates)
-        candidates.extend(board_jobs[max_new // 3 : max_new // 3 + remaining])
+    t0 = time.monotonic()
+    search_queries = queries if queries is not None else build_search_queries(
+        settings.target_roles, settings.target_locations, config=DISCOVERY_CONFIG
+    )
+    provider = SimplyHiredProvider(search_queries, max_details=max_details)
+    vacs, stats = provider.discover(client=client)
+    summary = ingest_vacancies(
+        settings.db_path,
+        vacs,
+        config=DISCOVERY_CONFIG,
+        exclude_irrelevant=exclude_irrelevant,
+    )
+    record_discovery_run(
+        settings.db_path,
+        provider=stats.provider,
+        companies_scanned=stats.companies_scanned,
+        listings_discovered=len(vacs),
+        details_fetched=stats.listings_retrieved,
+        active_verified=summary.get("verified_active", 0),
+        flutter_verified=summary.get("flutter_verified", 0),
+        fresher_count=summary.get("fresher_count", 0),
+        india_remote_count=summary.get("india_remote_count", 0),
+        duplicates=summary.get("duplicates", 0),
+        filtered_irrelevant=summary.get("filtered_irrelevant", 0),
+        errors_count=len(stats.errors),
+        error_sample="; ".join(stats.errors[:3]),
+        duration_sec=time.monotonic() - t0,
+    )
+    return {
+        "summary": summary,
+        "provider": {
+            "provider": stats.provider,
+            "companies_scanned": stats.companies_scanned,
+            "listings_retrieved": stats.listings_retrieved,
+            "errors": stats.errors,
+            "last_success_at": stats.last_success_at,
+        },
+    }
 
+
+def run_discovery(
+    settings: Settings,
+    max_new: int = 150,
+    *,
+    include_public_boards: bool = True,
+    include_maps_and_excel: bool = True,
+) -> int:
     inserted = 0
-    for item in candidates:
-        if inserted >= max_new:
-            break
-        if is_non_application_url(item["url"]):
-            continue
-        if insert_job_if_new(
-            settings.db_path,
-            url=item["url"],
-            company=item.get("company", ""),
-            role=item.get("role", ""),
-            source=item.get("source", ""),
-            hr_email=item.get("hr_email", ""),
-            priority_tier=int(item.get("priority_tier") or classify_priority_tier(item["url"], item.get("company", ""), item.get("role", ""))),
-            role_family=str(item.get("role_family") or classify_role_family(item.get("role", ""))),
-        ):
-            inserted += 1
+    if include_public_boards:
+        sh_res = discover_simplyhired_vacancies(
+            settings,
+            max_details=min(max_new, 80),
+            exclude_irrelevant=True,
+        )
+        inserted += int(sh_res.get("summary", {}).get("inserted", 0))
+
+    if not include_maps_and_excel or inserted >= max_new:
+        logger.info("Discovery complete: %d new jobs inserted.", inserted)
+        return inserted
+
+    from db import upsert_company
+    from job_verifier import extract_domain, normalize_company_name
+
+    sync_excel_companies_to_registry(settings)
+    maps_companies = discover_google_maps_companies(max_companies=25)
+    for item in maps_companies:
+        dom = item.get("company_domain") or extract_domain(item.get("official_url") or item.get("url") or "")
+        if dom and item.get("company"):
+            upsert_company(
+                settings.db_path,
+                company_domain=dom,
+                normalized_name=normalize_company_name(item["company"]),
+                name=item["company"],
+                official_url=item.get("official_url") or "",
+                career_url=item.get("career_url") or "",
+                ats_provider=item.get("ats_provider") or "",
+                ats_slug=item.get("ats_slug") or "",
+                city=item.get("city") or "",
+                source="google_maps",
+                source_evidence=item.get("source_evidence") or "",
+                verified=(item.get("verification_status") == "VERIFIED"),
+                verification_status=item.get("verification_status") or "NEEDS_REVIEW",
+                confidence=int(item.get("confidence") or 45),
+            )
 
     logger.info("Discovery complete: %d new jobs inserted.", inserted)
     return inserted
@@ -288,10 +561,13 @@ def ingest_vacancies(
     vacancies: list,
     *,
     config: dict | None = None,
+    exclude_irrelevant: bool = False,
 ) -> dict[str, int]:
     """Centralized Phase 4/5 ingestion pipeline: verify -> deduplicate -> score -> upsert.
 
     NEVER overwrites existing application statuses (APPLIED_EMAIL, APPLIED_FORM, BOUNCED, etc.).
+    When exclude_irrelevant=True, new non-Flutter, senior-only, or closed vacancies are filtered out
+    before inserting into jobs.
     """
     from config import DISCOVERY_CONFIG
     from db import upsert_company, upsert_verified_vacancy
@@ -311,15 +587,53 @@ def ingest_vacancies(
         "processed": 0,
         "inserted": 0,
         "updated": 0,
+        "existing_active": 0,
         "duplicates": 0,
         "verified_active": 0,
         "verified_closed": 0,
         "needs_review": 0,
         "high_match": 0,
+        "flutter_verified": 0,
+        "fresher_count": 0,
+        "india_remote_count": 0,
+        "filtered_irrelevant": 0,
     }
 
     for vac in vacancies:
         summary["processed"] += 1
+        dup_id = dedup.find_duplicate(vac)
+        is_dup = dup_id is not None
+
+        verification = verify_vacancy(vac, is_duplicate=is_dup)
+        match = score_vacancy(vac, verification=verification, config=cfg)
+
+        is_stale_board_listing = False
+        if vac.published_at and ("simplyhired." in (vac.listing_url or "").lower()):
+            try:
+                from datetime import datetime, timezone
+
+                pub_dt = datetime.strptime(vac.published_at[:10], "%Y-%m-%d").replace(tzinfo=timezone.utc)
+                if (datetime.now(timezone.utc) - pub_dt).days > 365:
+                    is_stale_board_listing = True
+            except ValueError:
+                pass
+
+        if (
+            exclude_irrelevant
+            and not is_dup
+            and (
+                match.category == "NOT_RELEVANT"
+                or verification.verification_status in ("VERIFIED_CLOSED", "INVALID_LISTING")
+                or is_senior_role(vac.title)
+                or is_stale_board_listing
+            )
+        ):
+            summary["filtered_irrelevant"] += 1
+            continue
+
+        if is_dup:
+            summary["duplicates"] += 1
+
         dom = vac.company_domain or extract_domain(vac.official_company_url or vac.career_page_url or vac.listing_url)
         if dom and vac.company:
             upsert_company(
@@ -338,19 +652,15 @@ def ingest_vacancies(
                 verified=bool(vac.ats_provider in ("greenhouse", "lever", "ashby") or vac.source == "official_career_jsonld"),
             )
 
-        dup_id = dedup.find_duplicate(vac)
-        is_dup = dup_id is not None
-        if is_dup:
-            summary["duplicates"] += 1
-
-        verification = verify_vacancy(vac, is_duplicate=is_dup)
-        match = score_vacancy(vac, verification=verification, config=cfg)
         loc_ok, loc_class, india_remote, _dist = evaluate_location_eligibility(
             vac.location, vac.workplace_type, vac.description, config=cfg
         )
-        exp_label, _exp_elig = extract_experience_requirement(vac.title, vac.description)
+        exp_label, exp_elig = extract_experience_requirement(vac.title, vac.description)
 
-        if verification.verification_status == "VERIFIED_ACTIVE":
+        raw_ver = verify_vacancy(vac, is_duplicate=False) if is_dup else verification
+        if is_dup and raw_ver.verification_status == "VERIFIED_ACTIVE":
+            summary["existing_active"] += 1
+        elif verification.verification_status == "VERIFIED_ACTIVE":
             summary["verified_active"] += 1
         elif verification.verification_status == "VERIFIED_CLOSED":
             summary["verified_closed"] += 1
@@ -358,6 +668,12 @@ def ingest_vacancies(
             summary["needs_review"] += 1
         if match.category == "HIGH_MATCH":
             summary["high_match"] += 1
+        if match.category in ("HIGH_MATCH", "GOOD_MATCH", "POSSIBLE_MATCH", "NEEDS_MANUAL_REVIEW"):
+            summary["flutter_verified"] += 1
+        if exp_elig == "FRESHER_OK":
+            summary["fresher_count"] += 1
+        if india_remote == "YES":
+            summary["india_remote_count"] += 1
 
         tier = 1 if loc_class == "NEARBY_AHMEDABAD" else (2 if loc_class == "INDIA_REMOTE" else 3)
         job_id, is_new = upsert_verified_vacancy(
@@ -391,6 +707,8 @@ def ingest_vacancies(
             match_breakdown_json=match.breakdown_json(),
             match_explanation=match.explanation_text(),
             published_at=vac.published_at,
+            salary_text=getattr(vac, "salary_text", ""),
+            employment_type=getattr(vac, "employment_type", ""),
             duplicate_of_id=dup_id,
         )
         dedup.register(job_id, vac)
@@ -408,13 +726,20 @@ def run_verified_discovery(
     greenhouse_boards: list[dict[str, str]] | None = None,
     lever_boards: list[dict[str, str]] | None = None,
     ashby_boards: list[dict[str, str]] | None = None,
+    smartrecruiters_boards: list[dict[str, str]] | None = None,
+    keka_boards: list[dict[str, str]] | None = None,
     career_sites: list[dict[str, str]] | None = None,
+    include_career_pages: bool = True,
+    max_career_sites: int = 20,
+    exclude_irrelevant: bool = True,
 ) -> dict:
-    """Safe, read-only discovery scan using documented public ATS feeds & official career pages."""
-    from db import get_conn, init_db
+    """Safe, read-only discovery scan using documented public ATS feeds & prioritized official career pages."""
+    import time
+    from db import get_conn, init_db, record_discovery_run
     from discovery_providers import (
         AshbyProvider,
         GreenhouseProvider,
+        KekaProvider,
         LeverProvider,
         OfficialCareerPageProvider,
         ProviderRegistry,
@@ -423,12 +748,18 @@ def run_verified_discovery(
 
     init_db(settings.db_path)
 
-    # Pull previously registered ATS boards & career sites from companies table if none passed
-    smartrecruiters_boards: list[dict[str, str]] = []
-    if all(x is None for x in (greenhouse_boards, lever_boards, ashby_boards, career_sites)):
-        greenhouse_boards, lever_boards, ashby_boards, career_sites = [], [], [], []
+    # Pull previously registered ATS boards & bounded career sites from companies table if none passed
+    if all(x is None for x in (greenhouse_boards, lever_boards, ashby_boards, smartrecruiters_boards, keka_boards, career_sites)):
+        greenhouse_boards, lever_boards, ashby_boards, smartrecruiters_boards, keka_boards, career_sites = [], [], [], [], [], []
         with get_conn(settings.db_path) as conn:
-            rows = conn.execute("SELECT * FROM companies").fetchall()
+            rows = conn.execute(
+                """
+                SELECT * FROM companies
+                ORDER BY CASE WHEN verification_status = 'VERIFIED' THEN 0 ELSE 1 END ASC,
+                         COALESCE(last_checked_at, '') ASC,
+                         id ASC
+                """
+            ).fetchall()
         for r in rows:
             entry = {
                 "slug": str(r["ats_slug"] or ""),
@@ -447,8 +778,11 @@ def run_verified_discovery(
                 ashby_boards.append(entry)
             elif p == "smartrecruiters" and entry["slug"]:
                 smartrecruiters_boards.append(entry)
-            elif entry["career_url"]:
-                career_sites.append(entry)
+            elif p == "keka" and entry["slug"]:
+                keka_boards.append(entry)
+            elif include_career_pages and p not in ("workday", "oracle") and entry["career_url"]:
+                if len(career_sites) < max_career_sites:
+                    career_sites.append(entry)
 
     providers = []
     if greenhouse_boards:
@@ -459,12 +793,59 @@ def run_verified_discovery(
         providers.append(AshbyProvider(ashby_boards))
     if smartrecruiters_boards:
         providers.append(SmartRecruitersProvider(smartrecruiters_boards))
-    if career_sites:
+    if keka_boards:
+        providers.append(KekaProvider(keka_boards))
+    if include_career_pages and career_sites:
         providers.append(OfficialCareerPageProvider(career_sites))
 
-    registry = ProviderRegistry(providers)
-    vacancies, stats = registry.run_all()
-    summary = ingest_vacancies(settings.db_path, vacancies)
+    from discovery_providers import ProviderStats
+
+    total_summary = {
+        "processed": 0,
+        "inserted": 0,
+        "updated": 0,
+        "existing_active": 0,
+        "duplicates": 0,
+        "verified_active": 0,
+        "verified_closed": 0,
+        "needs_review": 0,
+        "high_match": 0,
+        "flutter_verified": 0,
+        "fresher_count": 0,
+        "india_remote_count": 0,
+        "filtered_irrelevant": 0,
+    }
+    stats: list[ProviderStats] = []
+    for provider in providers:
+        pt0 = time.monotonic()
+        try:
+            p_vacs, s = provider.discover()
+        except Exception as exc:
+            logger.warning("Provider %s failed (isolated): %s", provider.name, exc)
+            s = ProviderStats(provider=provider.name, errors=[str(exc)])
+            p_vacs = []
+        p_summary = ingest_vacancies(settings.db_path, p_vacs, exclude_irrelevant=exclude_irrelevant)
+        p_elapsed = time.monotonic() - pt0
+        stats.append(s)
+        for k, v in p_summary.items():
+            total_summary[k] = total_summary.get(k, 0) + int(v)
+        record_discovery_run(
+            settings.db_path,
+            provider=s.provider,
+            companies_scanned=s.companies_scanned,
+            listings_discovered=s.listings_retrieved,
+            details_fetched=s.listings_retrieved,
+            active_verified=p_summary.get("verified_active", 0) + p_summary.get("existing_active", 0),
+            flutter_verified=p_summary.get("flutter_verified", 0),
+            fresher_count=p_summary.get("fresher_count", 0),
+            india_remote_count=p_summary.get("india_remote_count", 0),
+            duplicates=p_summary.get("duplicates", 0),
+            filtered_irrelevant=p_summary.get("filtered_irrelevant", 0),
+            errors_count=len(s.errors),
+            error_sample="; ".join(s.errors[:3]),
+            duration_sec=p_elapsed,
+        )
+    summary = total_summary
     return {
         "summary": summary,
         "providers": [

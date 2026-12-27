@@ -13,13 +13,18 @@ sys.path.insert(0, str(BASE_DIR))
 
 from config import get_settings
 from dashboard import generate_dashboard
-from db import get_conn, insert_job_if_new, update_job
+from db import cancel_approval_request, decide_approval_request, get_conn, insert_job_if_new, update_job
 
 
 def make_handler(settings):
     exports_dir = settings.exports_dir.resolve()
     proofs_dir = settings.proofs_dir.resolve()
     dashboard_path = (exports_dir / "dashboard.html").resolve()
+    resolved_root = settings.db_path.resolve().parent.parent
+    legacy_root = resolved_root if (resolved_root / "resume").exists() else settings.db_path.resolve().parent
+
+    def _refresh_dashboard() -> None:
+        generate_dashboard(settings.db_path, dashboard_path, proofs_dir, resume_root=legacy_root)
 
     class DashboardHandler(BaseHTTPRequestHandler):
         def _send_json(self, code: int, payload: dict) -> None:
@@ -34,7 +39,7 @@ def make_handler(settings):
             path = urlparse(self.path).path
             if path in ("/", "/dashboard.html", "/exports/dashboard.html"):
                 if not dashboard_path.exists():
-                    generate_dashboard(settings.db_path, dashboard_path, proofs_dir)
+                    _refresh_dashboard()
                 data = dashboard_path.read_bytes()
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -61,7 +66,14 @@ def make_handler(settings):
 
         def do_POST(self) -> None:
             path = urlparse(self.path).path
-            if path not in ("/api/skip", "/api/update_job", "/api/add_job"):
+            if path not in (
+                "/api/skip",
+                "/api/update_job",
+                "/api/add_job",
+                "/api/approve_request",
+                "/api/reject_request",
+                "/api/cancel_approval",
+            ):
                 self._send_json(404, {"ok": False, "error": "Not found"})
                 return
 
@@ -81,7 +93,7 @@ def make_handler(settings):
                     self._send_json(400, {"ok": False, "error": f"Invalid request: {exc}"})
                     return
                 update_job(settings.db_path, job_id, status="SKIPPED", error=reason)
-                generate_dashboard(settings.db_path, dashboard_path, proofs_dir)
+                _refresh_dashboard()
                 self._send_json(200, {"ok": True, "id": job_id, "status": "SKIPPED", "reason": reason})
                 return
 
@@ -112,8 +124,55 @@ def make_handler(settings):
                 if hr_email:
                     kwargs["hr_email"] = hr_email
                 update_job(settings.db_path, job_id, **kwargs)
-                generate_dashboard(settings.db_path, dashboard_path, proofs_dir)
+                _refresh_dashboard()
                 self._send_json(200, {"ok": True, "id": job_id, "status": new_status, "note": note})
+                return
+
+            if path in ("/api/approve_request", "/api/reject_request", "/api/cancel_approval"):
+                try:
+                    req_id = int(body["request_id"])
+                except Exception as exc:
+                    self._send_json(400, {"ok": False, "error": f"Invalid request_id: {exc}"})
+                    return
+                note = str(body.get("note") or "").strip()
+                expected_hash = str(body.get("content_hash") or "").strip()
+                with get_conn(settings.db_path) as conn:
+                    req_row = conn.execute(
+                        "SELECT id, job_id, status, content_hash FROM approval_requests WHERE id = ?",
+                        (req_id,),
+                    ).fetchone()
+                    if not req_row:
+                        self._send_json(404, {"ok": False, "error": f"Approval request #{req_id} not found"})
+                        return
+                    if req_row["status"] != "PENDING":
+                        self._send_json(409, {"ok": False, "error": f"Request #{req_id} is already {req_row['status']}"})
+                        return
+                    if expected_hash and req_row["content_hash"] and expected_hash != req_row["content_hash"]:
+                        self._send_json(409, {"ok": False, "error": "Application version changed; stale approval rejected"})
+                        return
+                    job_row = conn.execute(
+                        "SELECT id, status FROM jobs WHERE id = ?",
+                        (int(req_row["job_id"]),),
+                    ).fetchone()
+                    if not job_row or job_row["status"] not in ("AWAITING_APPROVAL", "QA_APPROVED"):
+                        self._send_json(409, {"ok": False, "error": "Parent job is not QA_APPROVED/AWAITING_APPROVAL; cannot bypass QA"})
+                        return
+
+                jid = int(req_row["job_id"])
+                if path == "/api/approve_request":
+                    decide_approval_request(settings.db_path, req_id, approved=True, note=note or "Approved via dashboard")
+                    final_req_status = "APPROVED"
+                elif path == "/api/reject_request":
+                    decide_approval_request(settings.db_path, req_id, approved=False, note=note or "Rejected via dashboard")
+                    update_job(settings.db_path, jid, status="REJECTED", qa_notes=note or "Rejected by user in approval queue")
+                    final_req_status = "REJECTED"
+                else:
+                    cancel_approval_request(settings.db_path, req_id, note=note or "Cancelled via dashboard")
+                    update_job(settings.db_path, jid, status="CANCELLED", qa_notes=note or "Approval cancelled by user")
+                    final_req_status = "CANCELLED"
+
+                _refresh_dashboard()
+                self._send_json(200, {"ok": True, "request_id": req_id, "job_id": jid, "status": final_req_status})
                 return
 
             # /api/add_job
@@ -157,7 +216,7 @@ def make_handler(settings):
                 status=status,
                 qa_notes=note,
             )
-            generate_dashboard(settings.db_path, dashboard_path, proofs_dir)
+            _refresh_dashboard()
             self._send_json(200, {"ok": True, "id": job_id, "company": company, "status": status, "url": url})
 
         def log_message(self, format: str, *args) -> None:

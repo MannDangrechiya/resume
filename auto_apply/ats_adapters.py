@@ -127,6 +127,14 @@ class SmartRecruitersAdapter(ATSFormAdapter):
         return "smartrecruiters.com" in host
 
 
+class KekaAdapter(ATSFormAdapter):
+    name = "keka"
+
+    def matches(self, url: str) -> bool:
+        host = (urllib.parse.urlparse(url or "").netloc or "").lower()
+        return host.endswith(".keka.com")
+
+
 class GenericFormAdapter(ATSFormAdapter):
     name = "generic"
 
@@ -136,6 +144,7 @@ _ADAPTERS: tuple[ATSFormAdapter, ...] = (
     LeverAdapter(),
     AshbyAdapter(),
     SmartRecruitersAdapter(),
+    KekaAdapter(),
     GenericFormAdapter(),
 )
 

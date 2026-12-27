@@ -259,9 +259,9 @@ def check_bounces(
     search_queries = [
         ("SINCE", since_date, "FROM", "mailer-daemon"),
         ("SINCE", since_date, "FROM", "postmaster"),
-        ("SINCE", since_date, "SUBJECT", "Delivery Status"),
+        ("SINCE", since_date, "SUBJECT", '"Delivery Status"'),
         ("SINCE", since_date, "SUBJECT", "Undeliverable"),
-        ("SINCE", since_date, "SUBJECT", "Mail Delivery"),
+        ("SINCE", since_date, "SUBJECT", '"Mail Delivery"'),
     ]
 
     bounces: list[dict[str, str]] = []

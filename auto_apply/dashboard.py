@@ -788,6 +788,14 @@ def _load_db_data(db_path: Path, proofs_dir: Path, resume_root: Path | None = No
                             "official_listing_url": str(row.get("official_listing_url") or ""),
                             "application_url": str(row.get("application_url") or ""),
                             "workplace_type": str(row.get("workplace_type") or ""),
+                            "salary_text": str(row.get("salary_text") or ""),
+                            "employment_type": str(row.get("employment_type") or ""),
+                            "cover_letter_text": str(row.get("cover_letter_text") or "")[:2000],
+                            "cover_letter_pdf": Path(str(row.get("cover_letter_pdf_path") or "")).name if row.get("cover_letter_pdf_path") else "",
+                            "resume_path": Path(str(row.get("resume_path") or "")).name if row.get("resume_path") else "",
+                            "email_send_allowed": bool(row.get("email_send_allowed")),
+                            "application_answers_json": str(row.get("application_answers_json") or ""),
+                            "prepared_at": str(row.get("prepared_at") or ""),
                             "discovery_sources": sources_by_job.get(job_id, []),
                             "reason": err_text or qa_text,
                             "is_bounced": is_bounced,
@@ -870,6 +878,8 @@ def _load_db_data(db_path: Path, proofs_dir: Path, resume_root: Path | None = No
     jobs_out.sort(key=lambda j: (j["priority_tier"], -(int(j["date_key"].replace("-", "")) if re.fullmatch(r"\d{4}-\d{2}-\d{2}", j["date_key"]) else 0), -j["id"]))
 
     tracker_sheets = _load_tracker_extra_sheets(resume_root)
+    from db import get_discovery_health
+    discovery_health = get_discovery_health(db_path)
 
     return {
         "generated_at_ist": datetime.now(IST).strftime("%Y-%m-%d %H:%M IST"),
@@ -881,6 +891,7 @@ def _load_db_data(db_path: Path, proofs_dir: Path, resume_root: Path | None = No
         "approval_requests": approvals_out,
         "gmail_events": gmail_events_out,
         "coverage_stats": coverage_stats,
+        "discovery_health": discovery_health,
         "tracker_sheets": tracker_sheets,
         "city_coords": {k: [v[0], v[1]] for k, v in CITY_COORDS.items()},
         "city_svg_coords": {k: [v[0], v[1]] for k, v in CITY_SVG_COORDS.items()},
@@ -1956,19 +1967,26 @@ def _render_html(payload: dict[str, Any]) -> str:
       syncThemeBtn();
 
       function renderKPIs() {{
+        const covStats = DATA.coverage_stats || {{}};
+        const appReqs = DATA.approval_requests || [];
+        const pendingApp = countBy(appReqs, a => a.status === "PENDING");
+        const isFlutterJob = (j) => /flutter|dart/i.test(j.role || "") || ["HIGH_MATCH","GOOD_MATCH","POSSIBLE_MATCH","NEEDS_MANUAL_REVIEW"].includes(j.match_category || "");
+        const isFresherJob = (j) => ["FRESHER","JUNIOR","INTERNSHIP","ENTRY_LEVEL","0_1_YEARS","0_2_YEARS"].includes(j.experience_req || "");
         const kpis = [
-          {{ label: "Total Tracked", value: JOBS.length, cls: "kpi-accent" }},
-          {{ label: "Applied Email", value: countBy(JOBS, j => j.status === "APPLIED_EMAIL" && !j.is_bounced), cls: "kpi-green" }},
-    {{ label: "Verified Active", value: countBy(JOBS, j => j.verification_status === "VERIFIED_ACTIVE"), cls: "kpi-green" }},
-    {{ label: "High Match", value: countBy(JOBS, j => j.match_category === "HIGH_MATCH"), cls: "kpi-green" }},
-    {{ label: "India Remote", value: countBy(JOBS, j => j.india_remote_eligible === "YES"), cls: "kpi-accent" }},
-    {{ label: "Needs Review", value: countBy(JOBS, j => j.verification_status === "NEEDS_REVIEW" || j.verification_status === "UNVERIFIED"), cls: "kpi-amber" }},
-          {{ label: "Applied Form", value: countBy(JOBS, j => j.status === "APPLIED_FORM"), cls: "kpi-green" }},
-          {{ label: "Applied Legacy", value: countBy(JOBS, j => j.status === "APPLIED_LEGACY"), cls: "kpi-green" }},
-          {{ label: "Manual Review", value: countBy(JOBS, j => j.status === "MANUAL_REVIEW"), cls: "kpi-amber" }},
-          {{ label: "Needs CAPTCHA", value: countBy(JOBS, j => j.status === "NEEDS_CAPTCHA"), cls: "kpi-amber" }},
+          {{ label: "Total Companies", value: covStats.total_companies ?? (DATA.companies || []).length, cls: "kpi-accent" }},
+          {{ label: "Verified Companies", value: covStats.verified_companies ?? 0, cls: "kpi-green" }},
+          {{ label: "Total Tracked Jobs", value: JOBS.length, cls: "kpi-accent" }},
+          {{ label: "Verified Active", value: countBy(JOBS, j => j.verification_status === "VERIFIED_ACTIVE"), cls: "kpi-green" }},
+          {{ label: "Genuine Flutter", value: countBy(JOBS, isFlutterJob), cls: "kpi-green" }},
+          {{ label: "Fresher & Intern", value: countBy(JOBS, isFresherJob), cls: "kpi-green" }},
+          {{ label: "High Match", value: countBy(JOBS, j => j.match_category === "HIGH_MATCH"), cls: "kpi-green" }},
+          {{ label: "India Remote", value: countBy(JOBS, j => j.india_remote_eligible === "YES"), cls: "kpi-accent" }},
+          {{ label: "Pending Approvals", value: pendingApp, cls: pendingApp ? "kpi-amber" : "" }},
+          {{ label: "Submitted / Applied", value: countBy(JOBS, j => ["APPLIED_EMAIL","APPLIED_FORM","APPLIED_LEGACY","SUBMITTED"].includes(j.status) && !j.is_bounced), cls: "kpi-green" }},
+          {{ label: "Interviews", value: countBy(JOBS, j => j.status === "INTERVIEW"), cls: "kpi-green" }},
+          {{ label: "Rejected", value: countBy(JOBS, j => ["REJECTED","QA_REJECTED"].includes(j.status)), cls: "kpi-red" }},
           {{ label: "Bounced / Invalid", value: countBy(JOBS, j => j.is_bounced || j.status === "BOUNCED"), cls: "kpi-red" }},
-          {{ label: "Discovered Queue", value: countBy(JOBS, j => j.status === "DISCOVERED"), cls: "" }},
+          {{ label: "Manual Review", value: countBy(JOBS, j => j.status === "MANUAL_REVIEW"), cls: "kpi-amber" }},
           {{ label: "Last Updated IST", value: DATA.generated_at_ist || "—", cls: "small" }},
         ];
         document.getElementById("kpi-grid").innerHTML = kpis
@@ -2655,15 +2673,53 @@ def _render_html(payload: dict[str, Any]) -> str:
   <section id="p46-section" style="max-width:1440px;margin:24px auto 48px;padding:0 20px;">
     <div style="background:var(--surface);border:1px solid var(--border);border-radius:14px;padding:20px;">
       <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;margin-bottom:14px;">
-        <h2 style="margin:0;font-size:18px;">Phase 4.6 — Discovery, Verification &amp; Company Registry</h2>
-        <div style="display:flex;gap:8px;">
-          <button type="button" id="p46-tab-jobs" class="btn btn-primary">Discovery Jobs</button>
+        <h2 style="margin:0;font-size:18px;">Urgent Sprint Queue, Discovery Verification &amp; Approval Hub</h2>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button type="button" id="p46-tab-urgent" class="btn btn-primary">Urgent Sprint Queue</button>
+          <button type="button" id="p46-tab-jobs" class="btn">Discovery Jobs</button>
           <button type="button" id="p46-tab-companies" class="btn">Company Registry</button>
+          <button type="button" id="p46-tab-approvals" class="btn">Pending Approvals</button>
+          <button type="button" id="p46-tab-gmail" class="btn">Gmail Events</button>
+          <button type="button" id="p46-tab-health" class="btn">Discovery Health</button>
         </div>
       </div>
       <div id="p46-cov-kpis" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-bottom:16px;"></div>
 
-      <div id="p46-jobs-panel">
+      <div id="p46-urgent-panel">
+        <div style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:12px;align-items:center;">
+          <select id="f-urg-scope">
+            <option value="all">All Active Sprint Opportunities (0-2 yrs)</option>
+            <option value="direct">Direct Employer / Verified HR / Queued Only</option>
+            <option value="ahm">Ahmedabad &amp; Gandhinagar Priority</option>
+            <option value="guj">All Gujarat</option>
+            <option value="remote">India-Remote Eligible</option>
+          </select>
+          <span class="muted" id="urg-summary" style="font-size:12px;">Sorted highest application value first (direct link + verified + 0-2 yrs + Ahmedabad/Remote + score)</span>
+        </div>
+        <div style="overflow-x:auto;">
+          <table class="jobs-table" style="width:100%;">
+            <thead>
+              <tr>
+                <th>Company</th>
+                <th>Job Title</th>
+                <th>Location</th>
+                <th>Exp Req</th>
+                <th>Source</th>
+                <th>Original URL</th>
+                <th>Direct App / Manual Link</th>
+                <th>Match</th>
+                <th>Vacancy Verification</th>
+                <th>Resume Status</th>
+                <th>Cover Letter</th>
+                <th>Approval Status</th>
+              </tr>
+            </thead>
+            <tbody id="p46-urgent-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div id="p46-jobs-panel" style="display:none;">
         <div style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:12px;">
           <input type="text" id="f-p46-search" placeholder="Search company / title / location..." style="min-width:220px;" />
           <select id="f-p46-size">
@@ -2681,6 +2737,7 @@ def _render_html(payload: dict[str, Any]) -> str:
             <option value="lever">Lever</option>
             <option value="ashby">Ashby</option>
             <option value="smartrecruiters">SmartRecruiters</option>
+            <option value="keka">Keka</option>
             <option value="workday">Workday</option>
             <option value="oracle">Oracle</option>
           </select>
@@ -2748,14 +2805,76 @@ def _render_html(payload: dict[str, Any]) -> str:
                 <th>Company</th>
                 <th>Website</th>
                 <th>Career Page</th>
+                <th>Location</th>
                 <th>ATS / Slug</th>
-                <th>Size</th>
+                <th>Confidence / Size</th>
                 <th>Verification</th>
-                <th>Active Jobs</th>
+                <th>Source / Active</th>
                 <th>Last Checked</th>
               </tr>
             </thead>
             <tbody id="p46-companies-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div id="p46-approvals-panel" style="display:none;">
+        <div class="muted" style="font-size:12px;margin-bottom:8px;">Approve / Reject / Cancel actions work when served via <code>python serve_dashboard.py</code>. Approvals are version-hashed and QA cannot be bypassed.</div>
+        <div id="p46-approval-msg" class="muted" style="font-size:12px;margin-bottom:8px;"></div>
+        <div style="overflow-x:auto;">
+          <table class="jobs-table" style="width:100%;">
+            <thead>
+              <tr>
+                <th>Req #</th>
+                <th>Company / Role / Loc</th>
+                <th>Channel &amp; Target</th>
+                <th>Preview, Cover Letter &amp; Answers</th>
+                <th>Match &amp; Verification</th>
+                <th>Status</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="p46-approvals-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div id="p46-gmail-panel" style="display:none;">
+        <div style="overflow-x:auto;">
+          <table class="jobs-table" style="width:100%;">
+            <thead>
+              <tr>
+                <th>Event</th>
+                <th>Sender</th>
+                <th>Subject</th>
+                <th>Matched By / Job</th>
+                <th>Received</th>
+                <th>Synced</th>
+              </tr>
+            </thead>
+            <tbody id="p46-gmail-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div id="p46-health-panel" style="display:none;">
+        <div id="p46-health-missing" class="muted" style="font-size:12px;margin-bottom:10px;"></div>
+        <div style="overflow-x:auto;">
+          <table class="jobs-table" style="width:100%;">
+            <thead>
+              <tr>
+                <th>Provider</th>
+                <th>Runs</th>
+                <th>Scanned</th>
+                <th>Listings / Details</th>
+                <th>Active / Flutter / Fresher / IN-Remote</th>
+                <th>Duplicates / Filtered</th>
+                <th>Errors</th>
+                <th>Avg Duration</th>
+                <th>Last Scan</th>
+              </tr>
+            </thead>
+            <tbody id="p46-health-tbody"></tbody>
           </table>
         </div>
       </div>
@@ -2793,24 +2912,193 @@ def _render_html(payload: dict[str, Any]) -> str:
         kpiWrap.innerHTML = cards.map(([l, v]) => `<div style="background:var(--surface-alt);border:1px solid var(--border);border-radius:10px;padding:10px 12px;"><div class="muted" style="font-size:11px;">${{esc46(l)}}</div><div style="font-size:18px;font-weight:700;margin-top:2px;">${{esc46(v)}}</div></div>`).join("");
       }}
 
+      const btnUrgent = document.getElementById("p46-tab-urgent");
       const btnJobs = document.getElementById("p46-tab-jobs");
       const btnComps = document.getElementById("p46-tab-companies");
+      const btnApprovals = document.getElementById("p46-tab-approvals");
+      const btnGmail = document.getElementById("p46-tab-gmail");
+      const btnHealth = document.getElementById("p46-tab-health");
+      const pnlUrgent = document.getElementById("p46-urgent-panel");
       const pnlJobs = document.getElementById("p46-jobs-panel");
       const pnlComps = document.getElementById("p46-companies-panel");
-      btnJobs.addEventListener("click", () => {{ pnlJobs.style.display = "block"; pnlComps.style.display = "none"; btnJobs.classList.add("btn-primary"); btnComps.classList.remove("btn-primary"); }});
-      btnComps.addEventListener("click", () => {{ pnlJobs.style.display = "none"; pnlComps.style.display = "block"; btnComps.classList.add("btn-primary"); btnJobs.classList.remove("btn-primary"); }});
+      const pnlApprovals = document.getElementById("p46-approvals-panel");
+      const pnlGmail = document.getElementById("p46-gmail-panel");
+      const pnlHealth = document.getElementById("p46-health-panel");
+      const tabPairs = [
+        [btnUrgent, pnlUrgent],
+        [btnJobs, pnlJobs],
+        [btnComps, pnlComps],
+        [btnApprovals, pnlApprovals],
+        [btnGmail, pnlGmail],
+        [btnHealth, pnlHealth],
+      ];
+      tabPairs.forEach(([b, p]) => b && b.addEventListener("click", () => {{
+        tabPairs.forEach(([ob, op]) => {{
+          if (!ob || !op) return;
+          op.style.display = ob === b ? "block" : "none";
+          ob.classList.toggle("btn-primary", ob === b);
+        }});
+      }}));
+
+      const approvals = P46_DATA.approval_requests || [];
+      const latestAppByJob = new Map();
+      approvals.forEach(a => {{
+        const k = String(a.job_id);
+        if (!latestAppByJob.has(k)) latestAppByJob.set(k, a);
+      }});
+
+      const isDirectAppUrl = (u) => Boolean(u && !/simplyhired\\.|indeed\\.|naukri\\./i.test(u));
+      const renderUrgentQueue = () => {{
+        const tbodyU = document.getElementById("p46-urgent-tbody");
+        if (!tbodyU) return;
+        const scope = (document.getElementById("f-urg-scope") || {{ value: "all" }}).value;
+        const eligibleStatuses = new Set(["DISCOVERED", "AWAITING_APPROVAL", "QA_APPROVED", "MANUAL_REVIEW"]);
+        const eligibleCats = new Set(["HIGH_MATCH", "GOOD_MATCH", "NEEDS_MANUAL_REVIEW", "POSSIBLE_MATCH"]);
+        let list = jobs.filter(j => {{
+          if (j.origin !== "state_db") return false;
+          if (!eligibleStatuses.has(j.status)) return false;
+          if (j.match_category && !eligibleCats.has(j.match_category)) return false;
+          if (!j.match_category && !j.prepared_at) return false;
+          const loc = `${{j.job_location || ""}} ${{j.city || ""}}`.toLowerCase();
+          const hasDirect = isDirectAppUrl(j.application_url) || isDirectAppUrl(j.career_page_url) || Boolean(j.email_send_allowed && j.hr_email);
+          if (scope === "direct" && !hasDirect) return false;
+          if (scope === "ahm" && !/(ahmedabad|gandhinagar|gift)/i.test(loc)) return false;
+          if (scope === "guj" && !/(ahmedabad|gandhinagar|gujarat|surat|vadodara|rajkot|gift)/i.test(loc)) return false;
+          if (scope === "remote" && j.india_remote_eligible !== "YES") return false;
+          return true;
+        }});
+        list.sort((a, b) => {{
+          const appA = latestAppByJob.get(String(a.id));
+          const appB = latestAppByJob.get(String(b.id));
+          const dirA = isDirectAppUrl(a.application_url) ? 3 : (a.email_send_allowed && a.hr_email ? 2 : (isDirectAppUrl(a.career_page_url) ? 1 : 0));
+          const dirB = isDirectAppUrl(b.application_url) ? 3 : (b.email_send_allowed && b.hr_email ? 2 : (isDirectAppUrl(b.career_page_url) ? 1 : 0));
+          if (dirB !== dirA) return dirB - dirA;
+          const qA = appA ? 1 : 0;
+          const qB = appB ? 1 : 0;
+          if (qB !== qA) return qB - qA;
+          if ((a.priority_tier || 3) !== (b.priority_tier || 3)) return (a.priority_tier || 3) - (b.priority_tier || 3);
+          return (b.match_score || 0) - (a.match_score || 0) || (b.id - a.id);
+        }});
+        const sumEl = document.getElementById("urg-summary");
+        if (sumEl) sumEl.textContent = `Showing ${{list.length}} urgent opportunities (0-2 yrs prioritized; review before approving)`;
+        tbodyU.innerHTML = list.map(j => {{
+          const req = latestAppByJob.get(String(j.id));
+          const origLink = j.url ? `<a href="${{esc46(j.url)}}" target="_blank" rel="noopener">Original</a>` : "—";
+          let directHtml = "";
+          if (isDirectAppUrl(j.application_url)) {{
+            directHtml = `<a href="${{esc46(j.application_url)}}" target="_blank" rel="noopener"><strong>Direct Apply</strong></a>`;
+          }} else if (isDirectAppUrl(j.career_page_url)) {{
+            directHtml = `<a href="${{esc46(j.career_page_url)}}" target="_blank" rel="noopener">Career Page (Manual)</a>`;
+          }} else if (j.url) {{
+            directHtml = `<a href="${{esc46(j.url)}}" target="_blank" rel="noopener">Manual Board Link</a>`;
+          }}
+          if (j.hr_email && j.email_send_allowed) {{
+            directHtml += `<div style="font-size:11px;"><a href="mailto:${{esc46(j.hr_email)}}">${{esc46(j.hr_email)}}</a></div>`;
+          }}
+          const resStat = j.resume_path ? `Ready (${{esc46(j.resume_path)}})` : "Pending";
+          const clStat = j.cover_letter_pdf ? `PDF + Text (${{esc46(j.cover_letter_pdf)}})` : (j.cover_letter_text ? "Text Ready" : "Pending");
+          const appStat = req ? `${{esc46(req.status)}} (#${{esc46(req.id)}})` : esc46(j.status || "DISCOVERED");
+          return `<tr>
+            <td><strong>${{esc46(j.company || "—")}}</strong><div class="muted" style="font-size:11px;">Tier ${{esc46(j.priority_tier)}}</div></td>
+            <td>${{esc46(j.role || "—")}}</td>
+            <td>${{esc46(j.job_location || j.city || "—")}}<div class="muted" style="font-size:11px;">IN-Remote: ${{esc46(j.india_remote_eligible || "UNKNOWN")}}</div></td>
+            <td>${{esc46(j.experience_req || "UNKNOWN")}}</td>
+            <td>${{esc46(j.source || "—")}}</td>
+            <td>${{origLink}}</td>
+            <td>${{directHtml || "—"}}</td>
+            <td><strong>${{esc46(j.match_score ?? "—")}}</strong><div class="muted" style="font-size:11px;">${{esc46(j.match_category || "—")}}</div></td>
+            <td><span class="tag">${{esc46(j.verification_status || "—")}}</span><div class="muted" style="font-size:11px;">${{esc46((j.verification_reason || "").slice(0, 55))}}</div></td>
+            <td style="font-size:11px;">${{resStat}}</td>
+            <td style="font-size:11px;">${{clStat}}</td>
+            <td><span class="tag">${{appStat}}</span></td>
+          </tr>`;
+        }}).join("") || `<tr><td colspan="12" class="muted">No urgent sprint opportunities in this filter.</td></tr>`;
+      }};
+      const fUrg = document.getElementById("f-urg-scope");
+      if (fUrg) fUrg.addEventListener("change", renderUrgentQueue);
+      renderUrgentQueue();
+      const gmailEvents = P46_DATA.gmail_events || [];
+      const jobById = new Map(jobs.map(j => [String(j.id), j]));
+      const appBody = document.getElementById("p46-approvals-tbody");
+      const appMsg = document.getElementById("p46-approval-msg");
+      const postApprovalAction = async (endpoint, reqId, contentHash) => {{
+        appMsg.textContent = "Submitting decision...";
+        try {{
+          const r = await fetch(endpoint, {{ method: "POST", headers: {{ "Content-Type": "application/json" }}, body: JSON.stringify({{ request_id: reqId, content_hash: contentHash || "" }}) }});
+          const data = await r.json();
+          if (!r.ok || !data.ok) throw new Error(data.error || "Request failed");
+          appMsg.textContent = `Updated request #${{reqId}} -> ${{data.status}}. Refreshing...`;
+          window.location.reload();
+        }} catch (err) {{
+          appMsg.textContent = `Action failed (run via serve_dashboard.py): ${{err.message}}`;
+        }}
+      }};
+      appBody.innerHTML = approvals.map(a => {{
+        const job = jobById.get(String(a.job_id)) || {{}};
+        const isPending = a.status === "PENDING";
+        const btns = isPending
+          ? `<button type="button" class="btn btn-primary p46-app-act" data-ep="/api/approve_request" data-id="${{a.id}}" data-hash="${{esc46(a.content_hash || "")}}">Approve</button>
+             <button type="button" class="btn p46-app-act" data-ep="/api/reject_request" data-id="${{a.id}}" data-hash="${{esc46(a.content_hash || "")}}">Reject</button>
+             <button type="button" class="btn p46-app-act" data-ep="/api/cancel_approval" data-id="${{a.id}}" data-hash="${{esc46(a.content_hash || "")}}">Cancel</button>`
+          : `<span class="muted">${{esc46(a.decided_at || "Decided")}}</span>`;
+        const clSnippet = (a.cover_letter || job.cover_letter_text || "").slice(0, 140);
+        const resName = (a.resume_path || job.resume_path || "Resume PDF").split(/[\\/]/).pop();
+        return `<tr>
+          <td>#${{esc46(a.id)}}<div class="muted" style="font-size:11px;">Job #${{esc46(a.job_id)}}</div><div class="muted" style="font-size:10px;">v:${{esc46((a.content_hash || "").slice(0,8) || "legacy")}}</div></td>
+          <td><strong>${{esc46(job.company || "—")}}</strong><div class="muted" style="font-size:11px;">${{esc46(job.role || "—")}}</div><div class="muted" style="font-size:11px;">${{esc46(job.job_location || job.city || "—")}}</div></td>
+          <td><span class="tag">${{esc46(a.channel)}}</span><div style="font-size:11px;word-break:break-all;">${{esc46(a.target)}}</div>${{job.url ? `<a href="${{esc46(job.url)}}" target="_blank" rel="noopener" style="font-size:11px;">Job URL</a>` : ""}}</td>
+          <td style="max-width:340px;"><div style="font-weight:600;font-size:12px;">${{esc46(a.subject || "(Form Pitch)")}}</div><div class="muted" style="font-size:11px;white-space:pre-wrap;">${{esc46((a.preview_text || "").slice(0, 180))}}</div>${{clSnippet ? `<div class="muted" style="font-size:11px;margin-top:4px;"><strong>Cover Letter:</strong> ${{esc46(clSnippet)}}...</div>` : ""}}<div class="muted" style="font-size:11px;"><strong>Resume:</strong> ${{esc46(resName)}}</div></td>
+          <td><div>Score: ${{esc46(job.match_score ?? "—")}} | Exp: ${{esc46(job.experience_req || "UNKNOWN")}}</div><div class="muted" style="font-size:11px;">${{esc46(job.verification_status || "—")}}: ${{esc46((job.verification_reason || "").slice(0, 60))}}</div></td>
+          <td><span class="tag">${{esc46(a.status)}}</span><div class="muted" style="font-size:10px;">${{esc46((a.created_at || "").slice(0,16))}}</div></td>
+          <td style="display:flex;gap:4px;flex-wrap:wrap;">${{btns}}</td>
+        </tr>`;
+      }}).join("") || `<tr><td colspan="7" class="muted">No approval requests queued yet.</td></tr>`;
+      appBody.querySelectorAll(".p46-app-act").forEach(btn => btn.addEventListener("click", () => postApprovalAction(btn.dataset.ep, Number(btn.dataset.id), btn.dataset.hash)));
+
+      const gmBody = document.getElementById("p46-gmail-tbody");
+      gmBody.innerHTML = gmailEvents.map(ev => `<tr>
+        <td><span class="tag">${{esc46(ev.event_type)}}</span></td>
+        <td style="font-size:12px;">${{esc46(ev.sender)}}</td>
+        <td style="font-size:12px;">${{esc46(ev.subject)}}</td>
+        <td style="font-size:11px;">${{esc46(ev.matched_by || "—")}} ${{ev.job_id ? `(Job #${{esc46(ev.job_id)}})` : ""}}</td>
+        <td style="font-size:11px;">${{esc46((ev.received_at || "").slice(0,22))}}</td>
+        <td style="font-size:11px;">${{esc46((ev.synced_at || "").slice(0,16))}}</td>
+      </tr>`).join("") || `<tr><td colspan="6" class="muted">No Gmail tracking events synced yet.</td></tr>`;
 
       const compBody = document.getElementById("p46-companies-tbody");
       compBody.innerHTML = companies.slice(0, 400).map(c => `<tr>
         <td><strong>${{esc46(c.name || c.company_domain)}}</strong><div class="muted" style="font-size:11px;">${{esc46(c.company_domain)}}</div></td>
         <td>${{c.official_url ? `<a href="${{esc46(c.official_url)}}" target="_blank" rel="noopener">Site</a>` : "—"}}</td>
         <td>${{c.career_url ? `<a href="${{esc46(c.career_url)}}" target="_blank" rel="noopener">Careers</a>` : "—"}}</td>
+        <td>${{esc46(c.location || c.city || "—")}}</td>
         <td>${{esc46(c.ats_provider || "—")}}${{c.ats_slug ? ` / ${{esc46(c.ats_slug)}}` : ""}}</td>
-        <td>${{esc46(c.company_size || "UNKNOWN")}}</td>
+        <td>${{esc46(c.confidence ?? 0)}}% <div class="muted" style="font-size:11px;">${{esc46(c.company_size || "UNKNOWN")}}</div></td>
         <td><span class="tag">${{esc46(c.verification_status || "UNVERIFIED")}}</span><div class="muted" style="font-size:11px;">${{esc46(c.verification_reason || "")}}</div></td>
-        <td>${{esc46(c.active_jobs_count || 0)}}</td>
+        <td>${{esc46(c.source || "—")}} <div class="muted" style="font-size:11px;">Active: ${{esc46(c.active_jobs_count || 0)}}</div></td>
         <td style="font-size:11px;">${{esc46((c.last_checked_at || "").slice(0,16))}}</td>
-      </tr>`).join("") || `<tr><td colspan="8" class="muted">No companies registered yet.</td></tr>`;
+      </tr>`).join("") || `<tr><td colspan="9" class="muted">No companies registered yet.</td></tr>`;
+
+      const dh = P46_DATA.discovery_health || {{}};
+      const mf = dh.missing_fields || {{}};
+      const dhMissing = document.getElementById("p46-health-missing");
+      if (dhMissing) {{
+        dhMissing.textContent = `DB Quality Snapshot (jobs=${{mf.total ?? jobs.length}}): missing_company=${{mf.missing_company ?? 0}}, missing_jd=${{mf.missing_jd ?? 0}}, missing_apply_url=${{mf.missing_apply_url ?? 0}}, missing_verification=${{mf.missing_verification ?? 0}}`;
+      }}
+      const dhBody = document.getElementById("p46-health-tbody");
+      if (dhBody) {{
+        const provRows = dh.providers || [];
+        dhBody.innerHTML = provRows.map(r => `<tr>
+          <td><strong>${{esc46(r.provider)}}</strong></td>
+          <td>${{esc46(r.runs_count || 0)}}</td>
+          <td>${{esc46(r.companies_scanned || 0)}}</td>
+          <td>${{esc46(r.listings_discovered || 0)}} / ${{esc46(r.details_fetched || 0)}}</td>
+          <td>${{esc46(r.active_verified || 0)}} / ${{esc46(r.flutter_verified || 0)}} / ${{esc46(r.fresher_count || 0)}} / ${{esc46(r.india_remote_count || 0)}}</td>
+          <td>${{esc46(r.duplicates || 0)}} / ${{esc46(r.filtered_irrelevant || 0)}}</td>
+          <td>${{esc46(r.errors_count || 0)}}</td>
+          <td>${{esc46(r.avg_duration_sec ?? 0)}}s</td>
+          <td style="font-size:11px;">${{esc46((r.last_run_at || "").slice(0,16))}}</td>
+        </tr>`).join("") || `<tr><td colspan="9" class="muted">No discovery_runs telemetry recorded yet.</td></tr>`;
+      }}
 
       const filterIds = ["f-p46-search", "f-p46-size", "f-p46-ats", "f-p46-remote", "f-p46-exp", "f-p46-match", "f-p46-vstatus"];
       const renderP46Jobs = () => {{

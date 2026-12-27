@@ -4,6 +4,7 @@ import logging
 
 from config import Settings
 from db import (
+    compute_application_hash,
     create_approval_request,
     get_conn,
     is_domain_in_cooldown,
@@ -29,7 +30,11 @@ class ExecutorAgent:
     def _is_qa_approved(self, job_id: int) -> bool:
         with get_conn(self.settings.db_path) as conn:
             row = conn.execute("SELECT status FROM jobs WHERE id = ?", (job_id,)).fetchone()
-            return row is not None and row["status"] == "QA_APPROVED"
+        if row is None:
+            return False
+        if row["status"] == "QA_APPROVED":
+            return True
+        return row["status"] == "AWAITING_APPROVAL" and is_job_approved(self.settings.db_path, job_id)
 
     def _queue_for_approval(
         self,
@@ -40,15 +45,25 @@ class ExecutorAgent:
         draft: TailoredApplication,
         extra_db_kwargs: dict[str, object] | None = None,
         hr_email: str | None = None,
+        cover_letter: str = "",
+        answers_json: str = "",
+        content_hash: str = "",
     ) -> str:
+        subject = draft.email_subject if channel == "EMAIL" else ""
+        preview = draft.email_body if channel == "EMAIL" else draft.application_message
+        resume_str = str(self.settings.resume_pdf_path)
         req_id = create_approval_request(
             self.settings.db_path,
             job_id=job_id,
             channel=channel,
             target=target,
-            subject=draft.email_subject if channel == "EMAIL" else "",
-            preview_text=draft.email_body if channel == "EMAIL" else draft.application_message,
+            subject=subject,
+            preview_text=preview,
             note="Awaiting explicit user approval before real submission/send",
+            content_hash=content_hash,
+            resume_path=resume_str,
+            cover_letter=cover_letter,
+            answers_json=answers_json,
         )
         kwargs: dict[str, object] = {
             "status": "AWAITING_APPROVAL",
@@ -72,6 +87,8 @@ class ExecutorAgent:
         draft: TailoredApplication,
         dry_run: bool = False,
         approved: bool = False,
+        cover_letter: str = "",
+        answers_json: str = "",
     ) -> str:
         if not self._is_qa_approved(job_id):
             raise PermissionError(f"Refusing execution: job {job_id} is not QA_APPROVED.")
@@ -79,10 +96,19 @@ class ExecutorAgent:
             update_job(self.settings.db_path, job_id, status="SKIPPED", error="Low-value search/homepage URL skipped")
             return "SKIPPED"
 
-        has_approval = approved or is_job_approved(self.settings.db_path, job_id)
-        needs_approval = (not dry_run) and self.settings.require_explicit_approval and (not has_approval)
-
+        resume_str = str(self.settings.resume_pdf_path)
         if hr_email and self.settings.auto_send_emails:
+            current_hash = compute_application_hash(
+                channel="EMAIL",
+                target=hr_email.strip().lower(),
+                subject=draft.email_subject,
+                preview_text=draft.email_body,
+                cover_letter=cover_letter,
+                resume_path=resume_str,
+                answers_json=answers_json,
+            )
+            has_approval = approved or is_job_approved(self.settings.db_path, job_id, expected_hash=current_hash)
+            needs_approval = (not dry_run) and self.settings.require_explicit_approval and (not has_approval)
             # 1. Verify email & cooldown BEFORE creating any approval request or sending.
             # Approval alone must NEVER override failed verification/QA.
             verification = verify_email(
@@ -124,6 +150,9 @@ class ExecutorAgent:
                     target=verification.email,
                     draft=draft,
                     extra_db_kwargs=verification.to_db_kwargs(),
+                    cover_letter=cover_letter,
+                    answers_json=answers_json,
+                    content_hash=current_hash,
                 )
             # 3. Explicitly approved (or dry-run) -> execute via central send gate
             send_cold_email(
@@ -148,6 +177,17 @@ class ExecutorAgent:
             return "APPLIED_EMAIL"
 
         if url.startswith("http"):
+            form_hash = compute_application_hash(
+                channel="FORM",
+                target=url.strip(),
+                subject="",
+                preview_text=draft.application_message,
+                cover_letter=cover_letter,
+                resume_path=resume_str,
+                answers_json=answers_json,
+            )
+            has_form_approval = approved or is_job_approved(self.settings.db_path, job_id, expected_hash=form_hash)
+            needs_approval = (not dry_run) and self.settings.require_explicit_approval and (not has_form_approval)
             # Never submit a real form without explicit approval: preview safely when needs_approval=True
             res = apply_via_form(
                 self.settings,
@@ -195,8 +235,19 @@ class ExecutorAgent:
                     )
                     return "MANUAL_REVIEW"
                 if self.settings.auto_send_emails:
+                    fb_hash = compute_application_hash(
+                        channel="EMAIL",
+                        target=fb_check.email,
+                        subject=draft.email_subject,
+                        preview_text=draft.email_body,
+                        cover_letter=cover_letter,
+                        resume_path=resume_str,
+                        answers_json=answers_json,
+                    )
+                    has_fb_approval = approved or is_job_approved(self.settings.db_path, job_id, expected_hash=fb_hash)
+                    needs_fb_approval = (not dry_run) and self.settings.require_explicit_approval and (not has_fb_approval)
                     # 2. Verified fallback email must still pass explicit approval gate before sending
-                    if needs_approval:
+                    if needs_fb_approval:
                         return self._queue_for_approval(
                             job_id=job_id,
                             channel="EMAIL",
@@ -204,6 +255,9 @@ class ExecutorAgent:
                             draft=draft,
                             hr_email=fb_check.email,
                             extra_db_kwargs=fb_check.to_db_kwargs(),
+                            cover_letter=cover_letter,
+                            answers_json=answers_json,
+                            content_hash=fb_hash,
                         )
                     send_cold_email(
                         self.settings,
@@ -245,6 +299,9 @@ class ExecutorAgent:
                     channel="FORM",
                     target=url,
                     draft=draft,
+                    cover_letter=cover_letter,
+                    answers_json=answers_json,
+                    content_hash=form_hash,
                 )
 
             final_form_status = res.status

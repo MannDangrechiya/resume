@@ -65,15 +65,24 @@ GENERIC_CAREER_PATHS = frozenset({"", "/", "/careers", "/career", "/jobs", "/joi
 FLUTTER_RE = re.compile(r"\bflutter\b", re.IGNORECASE)
 DART_RE = re.compile(r"\bdart\b", re.IGNORECASE)
 NON_FLUTTER_PRIMARY_RE = re.compile(
-    r"\b(react\s*native|kotlin\s*only|ios\s*only|swift\s*only|web\s*only|frontend\s*only|backend\s*only|java\s+backend|node\.?js\s+backend|php\s+developer)\b",
+    r"\b(react\s*native|kotlin\s*only|ios\s*only|swift\s*only|web\s*only|frontend\s*only|backend\s*only|"
+    r"java\s+backend|node\.?js\s+backend|php\s+developer)\b",
+    re.IGNORECASE,
+)
+NON_DEV_ROLE_RE = re.compile(
+    r"\b(trainer|faculty|tutor|instructor|teacher|mentor)\b",
     re.IGNORECASE,
 )
 SENIOR_TITLE_RE = re.compile(r"\b(senior|sr\.?|lead|principal|staff|architect|head|director|vp|engineering\s+manager)\b", re.IGNORECASE)
 FRESHER_TITLE_RE = re.compile(r"\b(fresher|entry[\s-]?level|junior|jr\.?|trainee|intern|internship|graduate|associate)\b", re.IGNORECASE)
-EXP_RANGE_RE = re.compile(r"\b(\d{1,2})\s*(?:\+|-\s*(\d{1,2})|to\s*(\d{1,2}))?\s*(?:years?|yrs?)\b", re.IGNORECASE)
+EXP_RANGE_RE = re.compile(r"\b(\d{1,2})\s*(?:\+|-\s*(\d{1,2})|to\s*(\d{1,2}))?\s*(?:years?|yrs?|y)\b", re.IGNORECASE)
 
 REMOTE_RE = re.compile(r"\b(remote|work\s*from\s*home|wfh|telecommute|distributed)\b", re.IGNORECASE)
-INDIA_RE = re.compile(r"\b(india|indian|ist|utc\s*\+\s*5:30|apac|worldwide|anywhere|global)\b", re.IGNORECASE)
+INDIA_RE = re.compile(
+    r"\b(india|indian|ist|utc\s*\+\s*5:30|apac|worldwide|anywhere|global|inr|"
+    r"bengaluru|bangalore|hyderabad|pune|mumbai|chennai|delhi|noida|gurgaon|gurugram|ahmedabad|gandhinagar|gujarat)\b",
+    re.IGNORECASE,
+)
 NON_INDIA_REMOTE_RE = re.compile(
     r"\b(us\s*only|usa\s*only|united\s*states\s*only|north\s*america\s*only|uk\s*only|eu\s*only|"
     r"emea\s*only|europe\s*only|canada\s*only|australia\s*only|latam\s*only|americas\s*only|"
@@ -180,7 +189,7 @@ def evaluate_location_eligibility(
     if is_remote:
         if NON_INDIA_REMOTE_RE.search(blob):
             return False, "NON_ELIGIBLE", "NO", min_dist
-        if INDIA_RE.search(f"{loc_low} {description[:1500]}"):
+        if INDIA_RE.search(f"{loc_low} {description[:1500]}") or "₹" in description[:1500]:
             return (include_india_remote, "INDIA_REMOTE" if include_india_remote else "NON_ELIGIBLE", "YES", min_dist)
         return False, "UNKNOWN", "UNKNOWN", min_dist
 
@@ -204,6 +213,8 @@ def classify_flutter_relevance(title: str, description: str = "") -> tuple[str, 
     t_dart = bool(DART_RE.search(t))
     d_dart = bool(DART_RE.search(d))
 
+    if NON_DEV_ROLE_RE.search(t):
+        return "NON_FLUTTER", "Title indicates a training/teaching role rather than software development"
     if NON_FLUTTER_PRIMARY_RE.search(t) and not t_flutter:
         return "NON_FLUTTER", "Title indicates a non-Flutter primary stack"
     if t_flutter:
@@ -228,16 +239,24 @@ def classify_experience_detailed(title: str, description: str = "") -> tuple[str
     t = (title or "").lower()
     d = (description or "").lower()
     blob = f"{t} {d}"
+    fresher_excluded = bool(
+        re.search(
+            r"\b(?:not\s+(?:for|meant\s+for|suitable\s+for|open\s+(?:for|to)|eligible\s+for)\s+freshers?"
+            r"|freshers?\s+(?:are\s+)?not\s+(?:eligible|allowed|preferred|considered)"
+            r"|no\s+freshers?)\b",
+            blob,
+        )
+    )
 
     if SENIOR_TITLE_RE.search(title or ""):
         return "SENIOR", "SENIOR_ONLY"
     if re.search(r"\bintern(ship)?\b", t):
         return "INTERNSHIP", "EXPLICITLY_FRESHER_FRIENDLY"
-    if re.search(r"\bfresher(s)?\b", blob):
+    if (not fresher_excluded) and re.search(r"\bfresher(s)?\b", blob):
         return "FRESHER", "EXPLICITLY_FRESHER_FRIENDLY"
-    if re.search(r"\bentry[\s-]?level\b", blob):
+    if (not fresher_excluded) and re.search(r"\bentry[\s-]?level\b", blob):
         return "ENTRY_LEVEL", "EXPLICITLY_FRESHER_FRIENDLY"
-    if re.search(r"\b(junior|jr\.?)\b", t):
+    if (not fresher_excluded) and re.search(r"\b(junior|jr\.?)\b", t):
         return "JUNIOR", "EXPLICITLY_FRESHER_FRIENDLY"
     if re.search(r"\b0\s*(?:-|to)\s*1\s*(?:years?|yrs?)\b", blob):
         return "0_1_YEARS", "EXPLICITLY_FRESHER_FRIENDLY"
@@ -245,10 +264,16 @@ def classify_experience_detailed(title: str, description: str = "") -> tuple[str
         return "0_2_YEARS", "EXPLICITLY_FRESHER_FRIENDLY"
     if re.search(r"\b1\s*(?:-|to)\s*2\s*(?:years?|yrs?)\b", blob):
         return "1_2_YEARS", "POTENTIALLY_SUITABLE"
-    if re.search(r"\b(?:minimum\s+)?([3-9]|1\d)\s*\+?\s*(?:years?|yrs?)\b", blob):
-        return "SENIOR", "SENIOR_ONLY"
-    if re.search(r"\b2\s*(?:\+|-\s*[3-9]|to\s*[3-9])\s*(?:years?|yrs?)\b", blob):
+    if re.search(r"\b2\s*(?:\+|-\s*[3-9]|to\s*[3-9])\s*(?:years?|yrs?|y)\b", blob) or re.search(
+        r"\b2\s*y\s*(?:-|to)\s*[3-9]\s*y\b", blob
+    ):
         return "2_PLUS_YEARS", "SENIOR_ONLY"
+    if re.search(r"\b(?:up\s+to\s+)?2\s*(?:years?|yrs?)\b", blob) and not re.search(
+        r"\b(?:minimum|at\s+least)\s+2\s*\+\s*(?:years?|yrs?)\b", blob
+    ):
+        return "2_YEARS", "POTENTIALLY_SUITABLE"
+    if re.search(r"\b(?:minimum\s+)?([3-9]|1\d)\s*\+?\s*(?:years?|yrs?|y)\b", blob):
+        return "SENIOR", "SENIOR_ONLY"
 
     matches = list(EXP_RANGE_RE.finditer(description or ""))
     if matches:
@@ -258,7 +283,7 @@ def classify_experience_detailed(title: str, description: str = "") -> tuple[str
         if min_req == 1:
             return "1_2_YEARS", "POTENTIALLY_SUITABLE"
         if min_req == 2:
-            return "2_PLUS_YEARS", "EXPERIENCE_UNCLEAR"
+            return "2_YEARS", "POTENTIALLY_SUITABLE"
         return "SENIOR", "SENIOR_ONLY"
 
     return "UNKNOWN", "EXPERIENCE_UNCLEAR"
@@ -304,7 +329,7 @@ def verify_vacancy(
     if vacancy.description and CLOSED_LISTING_RE.search(vacancy.description):
         return VerificationOutcome("VERIFIED_CLOSED", "Description states vacancy is closed/expired", vacancy.source_evidence, 90, True)
 
-    is_ats_official = vacancy.ats_provider in ("greenhouse", "lever", "ashby", "smartrecruiters") and bool(vacancy.ats_job_id)
+    is_ats_official = vacancy.ats_provider in ("greenhouse", "lever", "ashby", "smartrecruiters", "keka") and bool(vacancy.ats_job_id)
     if is_ats_official:
         if not vacancy.company or not vacancy.title:
             return VerificationOutcome("INVALID_LISTING", "Missing company or title in ATS listing", vacancy.source_evidence, 20, True)
@@ -414,11 +439,14 @@ def score_vacancy(
         factors["flutter_relevance"] = 0
         concerns.append(fl_reason)
 
-    # 2. Experience eligibility (25)
+    # 2. Experience eligibility (25) — candidate accepts 0-2 years (FRESHER/INTERN/0-1/1-2/2_YEARS)
     exp_label, exp_elig = extract_experience_requirement(vacancy.title, vacancy.description)
     if exp_elig == "FRESHER_OK":
         factors["experience_eligibility"] = w["experience_eligibility"]
         positives.append(f"Fresher/entry-level eligible ({exp_label})")
+    elif exp_label in ("1_2_YEARS", "2_YEARS"):
+        factors["experience_eligibility"] = 20
+        positives.append(f"Within 0-2 year experience target ({exp_label})")
     elif exp_elig == "SENIOR_EXCLUDED":
         factors["experience_eligibility"] = 0
         concerns.append(f"Senior/experienced requirement excluded ({exp_label})")
@@ -455,10 +483,18 @@ def score_vacancy(
         missing.append("No matching candidate skills explicitly listed")
 
     # 5. Role relevance (10)
-    if re.search(r"\b(flutter|mobile|android|app\s+developer|software\s+engineer)\b", vacancy.title or "", re.IGNORECASE):
+    entry_adjacent_re = re.compile(
+        r"\b(mobile\s*(?:app(?:lication)?\s*)?developer|android\s+developer|trainee\s+software|"
+        r"junior\s+software|associate\s+software|react\s+native)\b",
+        re.IGNORECASE,
+    )
+    is_adjacent_dev = bool(entry_adjacent_re.search(vacancy.title or "")) and not NON_DEV_ROLE_RE.search(vacancy.title or "")
+    if re.search(r"\b(flutter|mobile|android|app\s+developer|software\s+engineer|software\s+developer|dart)\b", vacancy.title or "", re.IGNORECASE):
         factors["role_relevance"] = w["role_relevance"]
         if vacancy.is_mnc and cfg.get("prioritize_mncs", True):
             positives.append("MNC/enterprise priority company")
+    elif is_adjacent_dev:
+        factors["role_relevance"] = 7
     else:
         factors["role_relevance"] = 3
 
@@ -474,11 +510,20 @@ def score_vacancy(
 
     total = sum(factors.values())
 
-    if fl_tag == "NON_FLUTTER":
+    if exp_elig == "SENIOR_EXCLUDED":
         category = "NOT_RELEVANT"
-    elif exp_elig == "SENIOR_EXCLUDED":
-        category = "NOT_RELEVANT"
-    elif fl_tag == "DART_ONLY_REVIEW" or exp_elig == "UNKNOWN" and total >= 50:
+    elif fl_tag == "NON_FLUTTER":
+        if is_adjacent_dev and len(matched_skills) >= 2:
+            if re.search(r"\breact\s*native\b", vacancy.title or "", re.IGNORECASE) and not FLUTTER_RE.search(hay):
+                concerns.append("React Native role without Flutter — verify React Native skill gap")
+                category = "NEEDS_MANUAL_REVIEW" if total >= 45 else "NOT_RELEVANT"
+            elif total >= 65 and exp_label != "UNKNOWN":
+                category = "GOOD_MATCH"
+            else:
+                category = "NEEDS_MANUAL_REVIEW" if total >= 45 else "NOT_RELEVANT"
+        else:
+            category = "NOT_RELEVANT"
+    elif fl_tag == "DART_ONLY_REVIEW" or (exp_label == "UNKNOWN" and total >= 50):
         category = "NEEDS_MANUAL_REVIEW"
     elif total >= 80:
         category = "HIGH_MATCH"

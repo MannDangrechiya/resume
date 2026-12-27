@@ -222,6 +222,41 @@ class TestMasterSystem(unittest.TestCase):
         self.assertTrue(record_gmail_event(self.settings.db_path, message_id="<m1@acme.in>", event_type="INTERVIEW", job_id=10))
         self.assertFalse(record_gmail_event(self.settings.db_path, message_id="<m1@acme.in>", event_type="INTERVIEW", job_id=10))
 
+    def test_run_daily_sync_gmail_mode_does_not_fail_argparse(self) -> None:
+        import run_daily
+        import sync_gmail_applications
+
+        with patch.object(sys, "argv", ["run_daily.py", "--mode", "sync-gmail"]), patch.object(
+            sync_gmail_applications, "main"
+        ) as mock_sync_main:
+            run_daily.main()
+        mock_sync_main.assert_called_once_with([])
+
+    def test_imap_bounce_search_quotes_multiword_subjects(self) -> None:
+        from mailer import check_bounces
+
+        insert_job_if_new(self.settings.db_path, url="https://a.in/j", company="A", role="Flutter", hr_email="hr@a.in")
+        with get_conn(self.settings.db_path) as conn:
+            jid = conn.execute("SELECT id FROM jobs WHERE url = 'https://a.in/j'").fetchone()["id"]
+        update_job(self.settings.db_path, jid, status="APPLIED_EMAIL")
+
+        seen_criteria: list[tuple[str, ...]] = []
+        mock_imap = MagicMock()
+        mock_imap.__enter__.return_value = mock_imap
+
+        def _capture_search(_charset, *args):
+            seen_criteria.append(args)
+            return ("OK", [b""])
+
+        mock_imap.search.side_effect = _capture_search
+        with patch("mailer.imaplib.IMAP4_SSL", return_value=mock_imap):
+            check_bounces(self.settings)
+
+        subject_terms = [c[3] for c in seen_criteria if len(c) >= 4 and c[2] == "SUBJECT"]
+        for term in subject_terms:
+            if " " in term:
+                self.assertTrue(term.startswith('"') and term.endswith('"'), f"Unquoted multi-word IMAP term: {term}")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 from datetime import datetime
 from pathlib import Path
@@ -9,6 +10,7 @@ from dashboard import generate_dashboard
 from db import IST, count_applied_today, count_invalid_emails, export_manual_queues, init_db, is_low_value_listing, record_run, update_job
 from discover import is_non_application_url, is_senior_role
 from mailer import check_bounces, send_summary_email
+from tailor import build_verified_application_answers, generate_cover_letter_pdf, generate_cover_letter_text
 from .executor_agent import ExecutorAgent
 from .qa_agent import QAAgent, is_generic_hr_email
 from .scout_agent import ScoutAgent
@@ -101,12 +103,16 @@ class ManagerAgent:
         bounces = check_bounces(self.settings)
         already_applied = count_applied_today(self.settings.db_path)
         cap = limit if limit is not None else max(0, self.settings.max_daily_applications - already_applied)
-        pending = self.scout.fetch_pending(limit=cap)
+        fetch_cap = max(cap * 5, 100) if cap > 0 else 0
+        pending = self.scout.fetch_pending(limit=fetch_cap) if fetch_cap > 0 else []
 
         qa_approved = qa_rejected = applied_form = applied_email = needs_captcha = manual_review = errors = 0
+        eligible_attempted = 0
         processed_rows: list[dict] = []
 
         for job in pending:
+            if eligible_attempted >= cap:
+                break
             try:
                 if is_low_value_listing(job.url, job.hr_email, job.source):
                     reason = "Low-value search listing or bare enterprise homepage without HR email"
@@ -116,8 +122,8 @@ class ManagerAgent:
                     )
                     continue
 
-                if is_senior_role(job.role):
-                    reason = "Senior/Lead/Architect/4+ yr role excluded"
+                if is_senior_role(job.role) or job.experience_req in ("SENIOR", "2_PLUS_YEARS"):
+                    reason = "Senior/Lead/Architect/2+ yr role excluded"
                     update_job(self.settings.db_path, job.id, status="SKIPPED", error=reason)
                     processed_rows.append(
                         {"id": job.id, "tier": job.priority_tier, "family": job.role_family, "company": job.company, "role": job.role, "url": job.url, "hr_email": job.hr_email, "score": "-", "status": "SKIPPED", "qa_notes": reason}
@@ -143,7 +149,29 @@ class ManagerAgent:
                     else job.hr_email
                 )
 
-                draft = self.tailor.draft(company=job.company, role=job.role, job_url=job.url)
+                if job.verification_status == "VERIFIED_CLOSED":
+                    reason = "Verified closed/expired listing excluded before preparation"
+                    update_job(self.settings.db_path, job.id, status="SKIPPED", error=reason)
+                    processed_rows.append(
+                        {"id": job.id, "tier": job.priority_tier, "family": job.role_family, "company": job.company, "role": job.role, "url": job.url, "hr_email": effective_hr_email, "score": "-", "status": "SKIPPED", "qa_notes": reason}
+                    )
+                    continue
+
+                if job.match_category == "NOT_RELEVANT":
+                    reason = "Verified non-Flutter / irrelevant job excluded before preparation"
+                    update_job(self.settings.db_path, job.id, status="SKIPPED", error=reason)
+                    processed_rows.append(
+                        {"id": job.id, "tier": job.priority_tier, "family": job.role_family, "company": job.company, "role": job.role, "url": job.url, "hr_email": effective_hr_email, "score": "-", "status": "SKIPPED", "qa_notes": reason}
+                    )
+                    continue
+
+                eligible_attempted += 1
+                draft = self.tailor.draft(
+                    company=job.company,
+                    role=job.role,
+                    job_url=job.url,
+                    job_snippet=job.jd_text,
+                )
                 if not draft.should_apply or draft.match_score < 5:
                     update_job(
                         self.settings.db_path,
@@ -213,12 +241,32 @@ class ManagerAgent:
                     continue
 
                 qa_approved += 1
+                cover_letter_txt = generate_cover_letter_text(
+                    self.settings, company=job.company, role=job.role, draft=draft
+                )
+                cover_pdf = generate_cover_letter_pdf(
+                    cover_letter_txt,
+                    self.settings.exports_dir / "cover_letters" / f"job_{job.id}.pdf",
+                )
+                answers_payload = dict(build_verified_application_answers(self.settings))
+                if getattr(draft, "application_answers", None):
+                    for k, v in draft.application_answers.items():
+                        if k in answers_payload and v and str(v).strip().upper() != "UNKNOWN":
+                            answers_payload[k] = str(v).strip()
+                answers_json = json.dumps(answers_payload, sort_keys=True)
+                prepared_ts = datetime.now(IST).strftime("%Y-%m-%d %H:%M IST")
+
                 update_job(
                     self.settings.db_path,
                     job.id,
                     status="QA_APPROVED",
                     match_score=draft.match_score,
                     qa_notes="QA passed",
+                    cover_letter_text=cover_letter_txt,
+                    cover_letter_pdf_path=str(cover_pdf),
+                    resume_path=str(self.settings.resume_pdf_path),
+                    application_answers_json=answers_json,
+                    prepared_at=prepared_ts,
                 )
 
                 final_status = self.executor.execute(
@@ -227,6 +275,8 @@ class ManagerAgent:
                     hr_email=effective_hr_email,
                     draft=draft,
                     dry_run=dry_run,
+                    cover_letter=cover_letter_txt,
+                    answers_json=answers_json,
                 )
                 if dry_run and final_status in ("APPLIED_EMAIL", "APPLIED_FORM"):
                     update_job(self.settings.db_path, job.id, status="DISCOVERED", qa_notes="Dry-run simulated")
@@ -237,7 +287,7 @@ class ManagerAgent:
                     applied_form += 1
                 elif final_status == "NEEDS_CAPTCHA":
                     needs_captcha += 1
-                elif final_status == "MANUAL_REVIEW":
+                elif final_status in ("MANUAL_REVIEW", "AWAITING_APPROVAL"):
                     manual_review += 1
                 elif final_status == "ERROR":
                     errors += 1

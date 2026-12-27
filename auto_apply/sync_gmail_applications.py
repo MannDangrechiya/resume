@@ -39,7 +39,33 @@ PLATFORM_PATTERNS: list[tuple[str, str]] = [
     ("workday", "myworkday"),
     ("ashby", "ashbyhq.com"),
     ("smartrecruiters", "smartrecruiters.com"),
+    ("keka", "keka.com"),
+    ("zohorecruit", "zohorecruit."),
+    ("freshteam", "freshteam.com"),
 ]
+
+SHARED_PLATFORM_DOMAINS = frozenset(
+    {
+        "gmail.com",
+        "googlemail.com",
+        "outlook.com",
+        "hotmail.com",
+        "yahoo.com",
+        "linkedin.com",
+        "naukri.com",
+        "indeed.com",
+        "simplyhired.co.in",
+        "simplyhired.com",
+        "greenhouse.io",
+        "lever.co",
+        "ashbyhq.com",
+        "smartrecruiters.com",
+        "myworkday.com",
+        "keka.com",
+        "zohorecruit.com",
+        "freshteam.com",
+    }
+)
 
 APPLIED_RE = re.compile(
     r"(your application (was|has been) (sent|submitted|received)|thank you for applying|"
@@ -137,13 +163,21 @@ def match_event_to_job(
     sender: str = "",
     subject: str = "",
     body: str = "",
+    thread_id: str = "",
+    prior_thread_map: dict[str, int] | None = None,
 ) -> tuple[int | None, str]:
-    """Match an email event to a job using email/domain and role/company signals."""
+    """Match an email event to a job using thread refs, email/domain, ATS sender & company/role signals."""
+    # 0. Thread / In-Reply-To / References correlation against prior tracked events
+    if thread_id and prior_thread_map:
+        for ref in re.findall(r"<[^>]+>", thread_id) or [thread_id.strip()]:
+            if ref in prior_thread_map:
+                return int(prior_thread_map[ref]), "thread_reference"
+
     s_low = (sender or "").lower()
     email_match = re.search(r"[a-z0-9._%+-]+@([a-z0-9.-]+\.[a-z]{2,})", s_low)
     sender_email = email_match.group(0) if email_match else ""
     sender_dom = email_match.group(1) if email_match else ""
-    text_low = f"{subject} {body}".lower()
+    text_low = f"{sender} {subject} {body}".lower()
 
     # 1. Exact HR email match
     if sender_email:
@@ -151,17 +185,22 @@ def match_event_to_job(
             if (j.get("hr_email") or "").strip().lower() == sender_email:
                 return int(j["id"]), "exact_hr_email"
 
-    # 2. Company domain match
-    if sender_dom and sender_dom not in ("gmail.com", "googlemail.com", "outlook.com", "yahoo.com", "linkedin.com", "naukri.com"):
+    # 2. Corporate domain match (never match shared personal or ATS vendor domains alone)
+    if sender_dom and not any(sender_dom == d or sender_dom.endswith(f".{d}") for d in SHARED_PLATFORM_DOMAINS):
         for j in jobs:
             dom = (j.get("company_domain") or "").strip().lower()
             if dom and (dom == sender_dom or sender_dom.endswith(f".{dom}")):
                 return int(j["id"]), "company_domain"
 
-    # 3. Company name + role keyword match
+    # 3. Company name (word-boundary match) + optional role confirmation
     for j in jobs:
-        comp = (j.get("company") or "").strip().lower()
-        if comp and len(comp) >= 4 and comp in text_low:
+        comp = (j.get("company") or "").strip()
+        if len(comp) < 4:
+            continue
+        if re.search(rf"\b{re.escape(comp.lower())}\b", text_low):
+            role = (j.get("role") or "").strip().lower()
+            if role and any(tok in text_low for tok in re.findall(r"[a-z]{4,}", role)):
+                return int(j["id"]), "company_and_role_in_text"
             return int(j["id"]), "company_name_in_text"
 
     return None, ""
@@ -193,14 +232,99 @@ def _body_text(msg: email.message.Message) -> str:
     return "\n".join(chunks)[:2000]
 
 
-def main() -> None:
+def sync_gmail_events(
+    settings,
+    *,
+    messages: list[dict[str, str]],
+    apply_changes: bool = False,
+) -> dict[str, int]:
+    """Process parsed Gmail message dicts idempotently into `gmail_events` and update matched job statuses.
+
+    Never sends replies and never marks Sent messages as delivered.
+    """
+    from db import init_db, record_gmail_event
+
+    init_db(settings.db_path)
+    with get_conn(settings.db_path) as conn:
+        jobs = [dict(r) for r in conn.execute("SELECT id, company, role, hr_email, company_domain, status FROM jobs").fetchall()]
+        prior_thread_map: dict[str, int] = {}
+        for er in conn.execute("SELECT message_id, thread_id, job_id FROM gmail_events WHERE job_id IS NOT NULL").fetchall():
+            for raw_id in (er["message_id"], er["thread_id"]):
+                if raw_id:
+                    for tok in re.findall(r"<[^>]+>", str(raw_id)) or [str(raw_id).strip()]:
+                        prior_thread_map[tok] = int(er["job_id"])
+
+    summary = {"processed": 0, "inserted": 0, "duplicates": 0, "matched": 0, "updated_status": 0}
+    status_map = {
+        "BOUNCED": "BOUNCED",
+        "INTERVIEW": "INTERVIEW",
+        "REJECTED": "REJECTED",
+        "RECRUITER_REPLIED": "REPLIED",
+    }
+
+    for m in messages:
+        summary["processed"] += 1
+        sender = str(m.get("sender") or "")
+        subject = str(m.get("subject") or "")
+        body = str(m.get("body") or "")
+        msg_id = str(m.get("message_id") or "")
+        thread_id = str(m.get("thread_id") or "")
+        received_at = str(m.get("date") or "")
+        is_sent = bool(m.get("is_sent_folder", False))
+
+        event_type = classify_gmail_event(sender=sender, subject=subject, body=body, is_sent_folder=is_sent)
+        job_id, matched_by = match_event_to_job(
+            jobs,
+            sender=sender,
+            subject=subject,
+            body=body,
+            thread_id=thread_id,
+            prior_thread_map=prior_thread_map,
+        )
+        if job_id is not None:
+            summary["matched"] += 1
+
+        if not apply_changes:
+            continue
+
+        inserted = record_gmail_event(
+            settings.db_path,
+            message_id=msg_id,
+            thread_id=thread_id,
+            job_id=job_id,
+            event_type=event_type,
+            sender=sender,
+            subject=subject,
+            matched_by=matched_by,
+            received_at=received_at,
+        )
+        if inserted:
+            summary["inserted"] += 1
+        else:
+            summary["duplicates"] += 1
+            continue
+
+        new_status = status_map.get(event_type)
+        if job_id is not None and new_status:
+            update_job(
+                settings.db_path,
+                job_id,
+                status=new_status,
+                qa_notes=f"Gmail event ({event_type}, matched by {matched_by}): {subject[:80]}",
+            )
+            summary["updated_status"] += 1
+
+    return summary
+
+
+def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
         description="Read-only Gmail IMAP sync for job application confirmations across all platforms."
     )
     parser.add_argument("--days", type=int, default=90, help="Look back N days (default: 90).")
     parser.add_argument("--max", type=int, default=250, help="Max recent messages to scan (default: 250).")
     parser.add_argument("--apply", action="store_true", help="Write new matches into state.db and refresh dashboard.html.")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     settings = get_settings()
     if not settings.gmail_address or not settings.gmail_app_password:
@@ -213,6 +337,7 @@ def main() -> None:
     search_terms = ["application", "applied", "interview", "shortlisted", "unfortunately", "regret"]
     matched_ids: set[bytes] = set()
     found: list[dict[str, str]] = []
+    parsed_events: list[dict[str, object]] = []
     with imaplib.IMAP4_SSL("imap.gmail.com", 993, timeout=25) as imap:
         imap.login(settings.gmail_address, settings.gmail_app_password)
         imap.select("INBOX", readonly=True)
@@ -237,11 +362,24 @@ def main() -> None:
             subject = _decode(msg.get("Subject"))
             date_hdr = _decode(msg.get("Date"))
             msg_id = _decode(msg.get("Message-ID")) or f"{sender}|{subject}|{date_hdr}"
+            thread_id = _decode(msg.get("In-Reply-To")) or _decode(msg.get("References")) or ""
+            body = _body_text(msg)
+
+            parsed_events.append(
+                {
+                    "message_id": msg_id,
+                    "thread_id": thread_id,
+                    "sender": sender,
+                    "subject": subject,
+                    "body": body,
+                    "date": date_hdr,
+                    "is_sent_folder": False,
+                }
+            )
 
             platform = _detect_platform(sender)
             if not platform:
                 continue
-            body = _body_text(msg)
             kind = _classify(subject, body)
             if not kind:
                 continue
@@ -259,6 +397,9 @@ def main() -> None:
                     "url": f"gmail://sync/{platform}/{key_hash}",
                 }
             )
+
+    event_summary = sync_gmail_events(settings, messages=parsed_events, apply_changes=args.apply)
+    print(f"\nGmail event sync summary (apply={args.apply}): {event_summary}")
 
     print(f"\nMatched {len(found)} job-platform email(s):")
     for item in found:

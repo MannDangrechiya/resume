@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import textwrap
 import time
 from pathlib import Path
 
@@ -31,6 +32,103 @@ class TailoredApplication(BaseModel):
             "and '- ' bullet points for the 3 highlights (never a single wall-of-text paragraph)."
         ),
     )
+    cover_letter: str = Field(default="", description="Optional structured cover letter based strictly on resume facts.")
+    application_answers: dict[str, str] = Field(
+        default_factory=dict,
+        description="Verified candidate answers only; unknown answers must remain omitted or UNKNOWN.",
+    )
+
+
+def build_verified_application_answers(settings: Settings) -> dict[str, str]:
+    """Return strictly verified candidate answers without inventing salary, legal, or employment data."""
+    return {
+        "applicant_name": settings.applicant_name,
+        "applicant_email": settings.applicant_email,
+        "applicant_phone": settings.applicant_phone,
+        "experience_years": settings.experience_years,
+        "notice_period": settings.notice_period,
+        "github_url": settings.github_url,
+        "linkedin_url": settings.linkedin_url,
+        "portfolio_url": settings.portfolio_url,
+        "resume_file": settings.resume_pdf_path.name,
+        "salary_expectation": "UNKNOWN",
+        "work_authorization_legal": "UNKNOWN",
+    }
+
+
+def generate_cover_letter_text(
+    settings: Settings,
+    *,
+    company: str,
+    role: str,
+    draft: TailoredApplication,
+) -> str:
+    """Create a clean plain-text cover letter from verified resume/draft content without fabricating facts."""
+    if draft.cover_letter.strip():
+        return draft.cover_letter.strip()
+    comp = company.strip() or "Hiring Team"
+    role_title = role.strip() or "Flutter Developer"
+    return "\n".join(
+        [
+            f"Cover Letter — {role_title} at {comp}",
+            "",
+            f"Dear {comp} Hiring Team,",
+            "",
+            draft.application_message.strip(),
+            "",
+            draft.email_body.strip(),
+            "",
+            f"Resume Attached: {settings.resume_pdf_path.name}",
+            f"Experience: {settings.experience_years} year | Notice Period: {settings.notice_period}",
+        ]
+    ).strip()
+
+
+def generate_cover_letter_pdf(text: str, out_path: Path) -> Path:
+    """Render a minimal single-page valid PDF 1.4 document cleanly offline (no external dependencies)."""
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    raw_lines = []
+    for para in (text or "").replace("\r\n", "\n").splitlines():
+        if not para.strip():
+            raw_lines.append("")
+        else:
+            raw_lines.extend(textwrap.wrap(para, width=88, replace_whitespace=False) or [""])
+    lines = raw_lines[:56]
+
+    def _pdf_esc(s: str) -> str:
+        safe = s.encode("latin-1", "replace").decode("latin-1")
+        return safe.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+
+    stream_cmds = ["BT", "/F1 10 Tf", "50 760 Td", "13 TL"]
+    for idx, line in enumerate(lines):
+        if idx == 0:
+            stream_cmds.append(f"({_pdf_esc(line)}) Tj")
+        else:
+            stream_cmds.append(f"T* ({_pdf_esc(line)}) Tj")
+    stream_cmds.append("ET")
+    stream_bytes = "\n".join(stream_cmds).encode("latin-1")
+
+    objs = [
+        b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n",
+        b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n",
+        b"3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >> endobj\n",
+        b"4 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n",
+        f"5 0 obj << /Length {len(stream_bytes)} >>\nstream\n".encode("latin-1") + stream_bytes + b"\nendstream\nendobj\n",
+    ]
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = [0]
+    for obj in objs:
+        offsets.append(len(out))
+        out.extend(obj)
+    xref_pos = len(out)
+    out.extend(f"xref\n0 {len(objs) + 1}\n0000000000 65535 f \n".encode("latin-1"))
+    for off in offsets[1:]:
+        out.extend(f"{off:010d} 00000 n \n".encode("latin-1"))
+    out.extend(
+        f"trailer << /Size {len(objs) + 1} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode("latin-1")
+    )
+    out_path.write_bytes(bytes(out))
+    return out_path
 
 
 def extract_resume_text(pdf_path: Path) -> str:
