@@ -330,7 +330,7 @@ def build_search_queries(
             seen_roles.add(low)
             ordered_roles.append(clean_r)
 
-    priority_locs = ["Ahmedabad", "Gandhinagar"]
+    priority_locs = ["Ahmedabad", "Gandhinagar", "GIFT City", "Surat", "Vadodara", "Rajkot"]
     if include_remote:
         priority_locs.extend(["Remote", "India"])
 
@@ -457,21 +457,30 @@ def discover_simplyhired_vacancies(
     settings: Settings,
     *,
     queries: list[tuple[str, str]] | None = None,
-    max_details: int = 80,
+    max_details: int = 150,
     exclude_irrelevant: bool = True,
     client=None,
 ) -> dict:
     """Fetch SimplyHired search + full detail pages and run central verification & matching."""
     import time
     from config import DISCOVERY_CONFIG
-    from db import record_discovery_run
+    from db import get_conn, record_discovery_run
     from discovery_providers import SimplyHiredProvider
 
     t0 = time.monotonic()
     search_queries = queries if queries is not None else build_search_queries(
         settings.target_roles, settings.target_locations, config=DISCOVERY_CONFIG
     )
-    provider = SimplyHiredProvider(search_queries, max_details=max_details)
+    skip_urls: set[str] = set()
+    if client is None and settings.db_path.exists():
+        with get_conn(settings.db_path) as conn:
+            for r in conn.execute("SELECT url FROM jobs WHERE url IS NOT NULL").fetchall():
+                skip_urls.add(str(r[0]).strip())
+            tbl = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='skipped_blocklist'").fetchone()
+            if tbl:
+                for r in conn.execute("SELECT url FROM skipped_blocklist WHERE url IS NOT NULL").fetchall():
+                    skip_urls.add(str(r[0]).strip())
+    provider = SimplyHiredProvider(search_queries, max_details=max_details, skip_urls=skip_urls)
     vacs, stats = provider.discover(client=client)
     summary = ingest_vacancies(
         settings.db_path,

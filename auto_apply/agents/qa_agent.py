@@ -192,7 +192,12 @@ EMAIL BODY:
         if not pdf.exists() or pdf.stat().st_size == 0 or pdf.suffix.lower() != ".pdf":
             errors.append(f"Resume PDF missing, empty, or invalid extension: {pdf}")
 
-        # 2. Duplicate, invalid/bounced & 30-day per-domain/company cooldown check
+        # 2. User-excluded companies, duplicate, invalid/bounced & 30-day cooldown check
+        from config import EXCLUDED_COMPANIES
+
+        comp_low = (company or "").lower()
+        if any(ex in comp_low for ex in EXCLUDED_COMPANIES):
+            errors.append(f"Excluded company by user preference: {company}")
         if self._is_duplicate_applied(url, company):
             errors.append(f"Duplicate application: {company or url} already marked applied.")
         if hr_email and is_domain_in_cooldown(self.settings.db_path, hr_email=hr_email, company=company, days=30):

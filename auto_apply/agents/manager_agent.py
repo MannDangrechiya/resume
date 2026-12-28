@@ -110,11 +110,20 @@ class ManagerAgent:
         eligible_attempted = 0
         processed_rows: list[dict] = []
 
+        from config import EXCLUDED_COMPANIES
+
         for job in pending:
             if eligible_attempted >= cap:
                 break
             target_url = job.application_url or job.url
             try:
+                if any(ex in (job.company or "").lower() for ex in EXCLUDED_COMPANIES):
+                    reason = f"Excluded company by user preference: {job.company}"
+                    update_job(self.settings.db_path, job.id, status="SKIPPED", error=reason)
+                    processed_rows.append(
+                        {"id": job.id, "tier": job.priority_tier, "family": job.role_family, "company": job.company, "role": job.role, "url": target_url, "hr_email": job.hr_email, "score": "-", "status": "SKIPPED", "qa_notes": reason}
+                    )
+                    continue
                 if is_low_value_listing(target_url, job.hr_email, job.source):
                     reason = "Low-value search listing or bare enterprise homepage without HR email"
                     update_job(self.settings.db_path, job.id, status="SKIPPED", error=reason)

@@ -75,4 +75,11 @@ PREVIOUS DRAFT:
                 temperature=0.2,
             ),
         )
-        return TailoredApplication(**json.loads(text))
+        data = json.loads(text)
+        if data.get("skip_reason") is None:
+            data["skip_reason"] = ""
+        if data.get("cover_letter") is None:
+            data["cover_letter"] = ""
+        if data.get("application_answers") is None:
+            data["application_answers"] = {}
+        return TailoredApplication(**data)

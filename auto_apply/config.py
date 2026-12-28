@@ -85,6 +85,12 @@ CANDIDATE_KNOWN_SKILLS: tuple[str, ...] = (
     "ci/cd",
 )
 
+# Companies explicitly excluded by user preference (never discover, queue, or apply)
+EXCLUDED_COMPANIES: tuple[str, ...] = (
+    "webito",
+    "webearl",
+)
+
 
 @dataclass(frozen=True)
 class Settings:

@@ -679,14 +679,18 @@ class SimplyHiredProvider(DiscoveryProvider):
         self,
         queries: list[tuple[str, str]],
         *,
-        max_details: int = 60,
+        max_details: int = 150,
         timeout: float = 15.0,
         delay_seconds: float = 0.2,
+        skip_urls: set[str] | None = None,
+        max_workers: int = 6,
     ) -> None:
         self.queries = list(queries)
         self.max_details = max(1, int(max_details))
         self.timeout = timeout
         self.delay_seconds = delay_seconds
+        self.skip_urls = {u.strip() for u in (skip_urls or set()) if u}
+        self.max_workers = max(1, int(max_workers))
 
     @staticmethod
     def parse_search_html(
@@ -873,73 +877,106 @@ class SimplyHiredProvider(DiscoveryProvider):
         )
 
     def discover(self, client: httpx.Client | None = None) -> tuple[list[DiscoveredVacancy], ProviderStats]:
+        from concurrent.futures import ThreadPoolExecutor
+
         stats = ProviderStats(provider=self.name)
         owns_client = client is None
         http = client or httpx.Client(headers={"User-Agent": USER_AGENT}, timeout=self.timeout, follow_redirects=True)
         cards_by_url: dict[str, dict[str, Any]] = {}
 
-        try:
-            for role, loc in self.queries:
-                stats.companies_scanned += 1
-                q_role = urllib.parse.quote_plus(role)
-                q_loc = urllib.parse.quote_plus(loc)
-                search_url = f"https://www.simplyhired.co.in/search?q={q_role}&l={q_loc}"
-                try:
-                    resp = fetch_with_retry(http, search_url, min_interval_sec=self.delay_seconds)
-                    if resp.status_code != 200:
-                        stats.errors.append(f"{search_url}: HTTP {resp.status_code}")
-                        continue
-                    for card in self.parse_search_html(resp.text, search_url=search_url, search_location=loc):
-                        url = card["listing_url"]
-                        if url not in cards_by_url:
-                            cards_by_url[url] = card
-                except Exception as exc:
-                    stats.errors.append(f"{search_url}: {exc}")
+        def _fetch_search(role: str, loc: str) -> tuple[str, str, int, str, str]:
+            q_role = urllib.parse.quote_plus(role)
+            q_loc = urllib.parse.quote_plus(loc)
+            search_url = f"https://www.simplyhired.co.in/search?q={q_role}&l={q_loc}"
+            try:
+                resp = fetch_with_retry(http, search_url, min_interval_sec=0.0 if client is None else self.delay_seconds)
+                return search_url, loc, resp.status_code, resp.text, ""
+            except Exception as exc:
+                return search_url, loc, 0, "", str(exc)
 
-            # Pre-filter obvious non-mobile and senior titles before detail fetches, prioritize newest first
+        def _fetch_detail(card: dict[str, Any]) -> tuple[dict[str, Any], int, str, str]:
+            detail_url = card["listing_url"]
+            try:
+                dresp = fetch_with_retry(http, detail_url, min_interval_sec=0.0 if client is None else self.delay_seconds)
+                return card, dresp.status_code, dresp.text, ""
+            except Exception as exc:
+                return card, 0, "", str(exc)
+
+        try:
+            if client is None and self.max_workers > 1 and len(self.queries) > 1:
+                with ThreadPoolExecutor(max_workers=self.max_workers) as pool:
+                    search_results = list(pool.map(lambda rl: _fetch_search(rl[0], rl[1]), self.queries))
+            else:
+                search_results = [_fetch_search(r, l) for r, l in self.queries]
+
+            for search_url, loc, status_code, html_text, err in search_results:
+                stats.companies_scanned += 1
+                if err:
+                    stats.errors.append(f"{search_url}: {err}")
+                    continue
+                if status_code != 200:
+                    stats.errors.append(f"{search_url}: HTTP {status_code}")
+                    continue
+                for card in self.parse_search_html(html_text, search_url=search_url, search_location=loc):
+                    url = card["listing_url"]
+                    if url not in cards_by_url:
+                        cards_by_url[url] = card
+
+            # Pre-filter obvious non-mobile, senior, and already-seen URLs before detail fetches
             filtered_cards = [
                 c
                 for c in cards_by_url.values()
-                if self._FLUTTER_PREFILTER_RE.search(c.get("title") or "")
+                if c.get("listing_url") not in self.skip_urls
+                and self._FLUTTER_PREFILTER_RE.search(c.get("title") or "")
                 and not self._SENIOR_PREFILTER_RE.search(c.get("title") or "")
             ]
             filtered_cards.sort(
                 key=lambda c: (
-                    0 if any(k in (c.get("search_location") or "").lower() for k in ("ahmedabad", "gandhinagar", "remote")) else 1,
+                    0 if any(k in (c.get("search_location") or "").lower() for k in ("ahmedabad", "gandhinagar", "gift")) else (
+                        1 if any(k in (c.get("search_location") or "").lower() for k in ("surat", "vadodara", "rajkot", "gujarat")) else (
+                            2 if "remote" in (c.get("search_location") or "").lower() else 3
+                        )
+                    ),
                     -int(c.get("published_ts") or 0),
                 )
             )
 
+            target_cards = filtered_cards[: self.max_details]
+            if client is None and self.max_workers > 1 and len(target_cards) > 1:
+                with ThreadPoolExecutor(max_workers=self.max_workers) as pool:
+                    detail_results = list(pool.map(_fetch_detail, target_cards))
+            else:
+                detail_results = [_fetch_detail(c) for c in target_cards]
+
             vacancies: list[DiscoveredVacancy] = []
-            for card in filtered_cards[: self.max_details]:
+            for card, status_code, html_text, err in detail_results:
                 detail_url = card["listing_url"]
-                try:
-                    dresp = fetch_with_retry(http, detail_url, min_interval_sec=self.delay_seconds)
-                    if dresp.status_code in (404, 410):
-                        vac = DiscoveredVacancy(
-                            company=card.get("company", ""),
-                            title=card.get("title", ""),
-                            source="simplyhired_in",
-                            listing_url=detail_url,
-                            application_url=detail_url,
-                            location=card.get("location", ""),
-                            workplace_type=card.get("workplace_type", ""),
-                            description=card.get("snippet", ""),
-                            is_open=False,
-                            source_evidence=f"simplyhired_detail_http_{dresp.status_code}",
-                        )
-                        vacancies.append(vac)
-                        continue
-                    if dresp.status_code != 200:
-                        stats.errors.append(f"{detail_url}: HTTP {dresp.status_code}")
-                        continue
-                    vac = self.parse_detail_html(dresp.text, listing_url=detail_url, fallback=card)
-                    if vac is not None:
-                        vacancies.append(vac)
-                        stats.listings_retrieved += 1
-                        stats.last_success_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-                except Exception as exc:
-                    stats.errors.append(f"{detail_url}: {exc}")
+                if err:
+                    stats.errors.append(f"{detail_url}: {err}")
+                    continue
+                if status_code in (404, 410):
+                    vac = DiscoveredVacancy(
+                        company=card.get("company", ""),
+                        title=card.get("title", ""),
+                        source="simplyhired_in",
+                        listing_url=detail_url,
+                        application_url=detail_url,
+                        location=card.get("location", ""),
+                        workplace_type=card.get("workplace_type", ""),
+                        description=card.get("snippet", ""),
+                        is_open=False,
+                        source_evidence=f"simplyhired_detail_http_{status_code}",
+                    )
+                    vacancies.append(vac)
+                    continue
+                if status_code != 200:
+                    stats.errors.append(f"{detail_url}: HTTP {status_code}")
+                    continue
+                vac = self.parse_detail_html(html_text, listing_url=detail_url, fallback=card)
+                if vac is not None:
+                    vacancies.append(vac)
+                    stats.listings_retrieved += 1
+                    stats.last_success_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         finally:
             if owns_client:
                 http.close()
