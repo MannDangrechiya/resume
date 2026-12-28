@@ -46,9 +46,10 @@ def main() -> None:
                 sync_gmail_applications.main([])
                 return
             discover_only = args.discover_only or args.mode == "discover-only"
-            dry_run = args.dry_run or args.mode == "prepare"
+            prepare_only = args.mode == "prepare"
+            dry_run = args.dry_run
             manager = ManagerAgent(settings)
-            manager.run(dry_run=dry_run, discover_only=discover_only, limit=args.limit)
+            manager.run(dry_run=dry_run, discover_only=discover_only, prepare_only=prepare_only, limit=args.limit)
     except LockAlreadyHeldError as exc:
         logger.warning("%s", exc)
         raise SystemExit(2)

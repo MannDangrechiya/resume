@@ -24,6 +24,8 @@ class JobCandidate:
     verification_status: str = ""
     match_category: str = ""
     experience_req: str = "UNKNOWN"
+    application_url: str = ""
+    retry_count: int = 0
 
 
 class ScoutAgent:
@@ -67,6 +69,8 @@ class ScoutAgent:
                 verification_status=str(r.get("verification_status") or ""),
                 match_category=str(r.get("match_category") or ""),
                 experience_req=str(r.get("experience_req") or "UNKNOWN"),
+                application_url=str(r.get("application_url") or ""),
+                retry_count=int(r.get("retry_count") or 0),
             )
             for r in rows
         ]

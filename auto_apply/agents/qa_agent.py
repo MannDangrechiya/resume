@@ -151,6 +151,8 @@ Flag ANY invented years of experience, fake companies, unverified metrics, or sk
 RESUME:
 {resume_text}
 
+Return JSON with exact keys: {{"is_factual": true/false, "issues": ["..."]}}.
+
 APPLICATION MESSAGE:
 {draft.application_message}
 
@@ -166,7 +168,6 @@ EMAIL BODY:
             contents=prompt,
             config=types.GenerateContentConfig(
                 response_mime_type="application/json",
-                response_schema=FactualityAudit,
                 temperature=0.0,
             ),
         )

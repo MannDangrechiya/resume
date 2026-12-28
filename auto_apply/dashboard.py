@@ -240,6 +240,14 @@ def _is_search_url(url: str) -> bool:
             "indeed.co.in/jobs?q=",
             "linkedin.com/jobs/search",
             "naukri.com/flutter",
+            "wellfound.com/role/",
+            "cutshort.io/jobs/",
+            "arc.dev/remote-jobs",
+            "lemon.io/for-developers",
+            "codementor.io/freelance-jobs",
+            "freelancer.in/jobs/",
+            "upwork.com/nx/search",
+            "reddit.com/r/forhire",
         )
     )
 
@@ -802,8 +810,18 @@ def _load_db_data(db_path: Path, proofs_dir: Path, resume_root: Path | None = No
                             "proof": proof_index.get(job_id, ""),
                         }
                     )
+            if "skipped_blocklist" in tables:
+                for r in conn.execute("SELECT url, company FROM skipped_blocklist").fetchall():
+                    u_k = str(r["url"] or "").strip().rstrip("/").lower()
+                    if u_k:
+                        seen_urls.add(u_k)
+                    c_k = _clean_company_name(str(r["company"] or ""), "").lower()
+                    if c_k:
+                        seen_company_role.add((c_k, "__block__"))
         finally:
             conn.close()
+
+    seen_db_companies = {c.lower() for (c, _) in seen_company_role if c}
 
     # Read-only legacy tracker ingestion & deduplication
     legacy_merged = 0
@@ -816,11 +834,17 @@ def _load_db_data(db_path: Path, proofs_dir: Path, resume_root: Path | None = No
             company = _clean_company_name(str(lr.get("company") or ""), url)
             role = str(lr.get("role") or "").strip()
             cr_key = (company.lower(), role.lower())
+            lr_status = str(lr.get("status") or "DISCOVERED").strip().upper()
 
-            if url_key and not _is_search_url(url) and url_key in seen_urls:
+            if url_key and url_key in seen_urls:
                 continue
             if company and cr_key in seen_company_role:
                 continue
+            if lr_status == "DISCOVERED":
+                if company and company.lower() in seen_db_companies:
+                    continue
+                if not url or _is_search_url(url) or url_key.endswith(("/careers", "/careers/apply.html")):
+                    continue
 
             if url_key and not _is_search_url(url):
                 seen_urls.add(url_key)
@@ -1613,9 +1637,26 @@ def _render_html(payload: dict[str, Any]) -> str:
     @media (prefers-reduced-motion: reduce) {{
       *, *::before, *::after {{ transition: none !important; animation: none !important; }}
     }}
+    .ui-toast {{
+      position: fixed; right: 20px; bottom: 20px; z-index: 9999;
+      background: var(--surface); color: var(--text);
+      border: 1px solid var(--border); border-left: 4px solid #22c55e;
+      border-radius: 10px; padding: 10px 16px; font-size: 13px; font-weight: 600;
+      box-shadow: 0 10px 28px rgba(0,0,0,0.28);
+      opacity: 0; transform: translateY(10px); pointer-events: none;
+      transition: opacity 0.2s ease, transform 0.2s ease;
+    }}
+    .ui-toast.show {{ opacity: 1; transform: translateY(0); }}
+    .ui-toast.err {{ border-left-color: #ef4444; }}
+    @keyframes rowFlash {{
+      0% {{ background-color: rgba(34, 197, 94, 0.22); }}
+      100% {{ background-color: transparent; }}
+    }}
+    tr.row-flash {{ animation: rowFlash 0.9s ease-out; }}
   </style>
 </head>
 <body>
+  <div id="ui-toast" class="ui-toast" role="status" aria-live="polite"></div>
   <div class="container">
     <header>
       <div class="header-brand">
@@ -1690,7 +1731,7 @@ def _render_html(payload: dict[str, Any]) -> str:
         <div class="chips" id="status-chips"></div>
         <div class="actions">
           <label class="toggle">
-            <input type="checkbox" id="f-hide-bad" />
+            <input type="checkbox" id="f-hide-bad" checked />
             Hide Bounced / Skipped
           </label>
           <button class="btn" id="btn-reset" type="button">Reset Filters</button>
@@ -1930,7 +1971,7 @@ def _render_html(payload: dict[str, Any]) -> str:
         city: "",
         dateFrom: "",
         dateTo: "",
-        hideBad: false,
+        hideBad: true,
         sortKey: "priority_tier",
         sortDir: "asc",
         page: 1,
@@ -2451,9 +2492,11 @@ def _render_html(payload: dict[str, Any]) -> str:
                 rec.status = "APPLIED_FORM";
                 rec.reason = data.note;
               }}
+              if (window.__p46Sync) window.__p46Sync.updateJobStatus(jobId, "APPLIED_FORM");
               renderKPIs();
               if (typeof renderStatusDist === "function") renderStatusDist();
               render();
+              if (window.__showToast) window.__showToast(`Marked #${{jobId}} as APPLIED_FORM`);
             }} catch (err) {{
               btn.disabled = false;
               btn.textContent = "Applied";
@@ -2484,9 +2527,11 @@ def _render_html(payload: dict[str, Any]) -> str:
                 rec.status = "SKIPPED";
                 rec.reason = data.reason;
               }}
+              if (window.__p46Sync) window.__p46Sync.updateJobStatus(jobId, "SKIPPED");
               renderKPIs();
               if (typeof renderStatusDist === "function") renderStatusDist();
               render();
+              if (window.__showToast) window.__showToast(`Skipped #${{jobId}}`);
             }} catch (err) {{
               btn.disabled = false;
               btn.textContent = "No Flutter";
@@ -2495,6 +2540,34 @@ def _render_html(payload: dict[str, Any]) -> str:
           }});
         }});
       }}
+
+      window.__showToast = (message, isError = false) => {{
+        const el = document.getElementById("ui-toast");
+        if (!el) return;
+        el.textContent = message;
+        el.classList.toggle("err", Boolean(isError));
+        el.classList.add("show");
+        clearTimeout(window.__toastTimer);
+        window.__toastTimer = setTimeout(() => el.classList.remove("show"), 2600);
+      }};
+      window.__mainDashSync = {{
+        updateJobStatus(jobId, newStatus, note) {{
+          const rec = JOBS.find(x => Number(x.id) === Number(jobId) && x.origin === "state_db");
+          if (rec) {{
+            rec.status = newStatus;
+            if (note) rec.reason = note;
+          }}
+          renderKPIs();
+          if (typeof renderStatusDist === "function") renderStatusDist();
+          render();
+        }},
+        addJob(jobObj) {{
+          JOBS.unshift(jobObj);
+          renderKPIs();
+          if (typeof renderStatusDist === "function") renderStatusDist();
+          render();
+        }},
+      }};
 
       const addBtn = document.getElementById("btn-add-job");
       if (addBtn) {{
@@ -2526,13 +2599,36 @@ def _render_html(payload: dict[str, Any]) -> str:
             }});
             const data = await resp.json();
             if (!resp.ok || !data.ok) throw new Error(data.error || "Request failed");
-            msg.textContent = `Saved #${{data.id}} (${{data.status}})! Reloading…`;
+            addBtn.disabled = false;
+            const today = new Date().toISOString().slice(0, 10);
+            const newRec = {{
+              id: data.id,
+              origin: "state_db",
+              company: data.company || company,
+              role: data.role || "Flutter Developer",
+              url: data.url || url,
+              hr_email: data.hr_email || hr_email,
+              priority_tier: data.priority_tier || priority_tier,
+              status: data.status || status,
+              reason: data.note || note,
+              source: "manual_dashboard",
+              city: "",
+              run_date: today,
+            }};
+            window.__mainDashSync.addJob(newRec);
+            if (window.__p46Sync) window.__p46Sync.addJob(newRec);
+            ["add-company", "add-url", "add-email", "add-note"].forEach(id => {{
+              const el = document.getElementById(id);
+              if (el) el.value = "";
+            }});
+            msg.textContent = `Saved #${{data.id}} (${{data.status}})!`;
             msg.style.color = "#22c55e";
-            setTimeout(() => window.location.reload(), 600);
+            window.__showToast(`Saved #${{data.id}} (${{data.status}})`);
           }} catch (err) {{
             addBtn.disabled = false;
             msg.textContent = "Error: " + err.message;
             msg.style.color = "#ef4444";
+            window.__showToast("Error: " + err.message, true);
           }}
         }});
       }}
@@ -2639,7 +2735,7 @@ def _render_html(payload: dict[str, Any]) -> str:
       }});
       document.getElementById("btn-reset").addEventListener("click", () => {{
         state.search = ""; state.origin = ""; state.platform = ""; state.status = ""; state.tier = ""; state.city = "";
-        state.dateFrom = ""; state.dateTo = ""; state.hideBad = false; state.page = 1;
+        state.dateFrom = ""; state.dateTo = ""; state.hideBad = true; state.page = 1;
         state.sortKey = "priority_tier"; state.sortDir = "asc";
         document.getElementById("f-search").value = "";
         document.getElementById("f-origin").value = "";
@@ -2649,7 +2745,7 @@ def _render_html(payload: dict[str, Any]) -> str:
         document.getElementById("f-city").value = "";
         document.getElementById("f-from").value = "";
         document.getElementById("f-to").value = "";
-        document.getElementById("f-hide-bad").checked = false;
+        document.getElementById("f-hide-bad").checked = true;
         render();
       }});
 
@@ -3010,9 +3106,59 @@ def _render_html(payload: dict[str, Any]) -> str:
             <td><span class="tag">${{esc46(j.verification_status || "—")}}</span><div class="muted" style="font-size:11px;">${{esc46((j.verification_reason || "").slice(0, 55))}}</div></td>
             <td style="font-size:11px;">${{resStat}}</td>
             <td style="font-size:11px;">${{clStat}}</td>
-            <td><span class="tag">${{appStat}}</span></td>
+            <td>
+              <span class="tag">${{appStat}}</span>
+              <div style="display:flex;gap:4px;flex-wrap:wrap;margin-top:6px;">
+                <button type="button" class="btn p46-urg-detail" data-id="${{j.id}}" style="padding:3px 7px;font-size:11px;">JD</button>
+                <button type="button" class="btn btn-primary p46-urg-applied" data-id="${{j.id}}" style="padding:3px 7px;font-size:11px;">Applied</button>
+                <button type="button" class="btn p46-urg-skip" data-id="${{j.id}}" style="padding:3px 7px;font-size:11px;">Skip</button>
+              </div>
+            </td>
           </tr>`;
         }}).join("") || `<tr><td colspan="12" class="muted">No urgent sprint opportunities in this filter.</td></tr>`;
+        tbodyU.querySelectorAll(".p46-urg-detail").forEach(btn => btn.addEventListener("click", () => openP46DetailModal(btn.dataset.id)));
+        tbodyU.querySelectorAll(".p46-urg-applied").forEach(btn => btn.addEventListener("click", async () => {{
+          if (!window.location.protocol.startsWith("http")) {{
+            alert("Run serve_dashboard.py and open http://127.0.0.1:8765/ to save changes.");
+            return;
+          }}
+          const jid = Number(btn.dataset.id);
+          btn.disabled = true; btn.textContent = "Saving…";
+          try {{
+            const r = await fetch("/api/update_job", {{ method: "POST", headers: {{ "Content-Type": "application/json" }}, body: JSON.stringify({{ id: jid, status: "APPLIED_FORM", note: "Marked applied manually via Urgent Sprint Queue" }}) }});
+            const data = await r.json();
+            if (!r.ok || !data.ok) throw new Error(data.error || "Request failed");
+            const jObj = jobById.get(String(jid));
+            if (jObj) jObj.status = "APPLIED_FORM";
+            if (window.__mainDashSync) window.__mainDashSync.updateJobStatus(jid, "APPLIED_FORM", data.note);
+            renderUrgentQueue();
+            if (window.__showToast) window.__showToast(`Marked #${{jid}} as APPLIED_FORM`);
+          }} catch (err) {{
+            btn.disabled = false; btn.textContent = "Applied";
+            if (window.__showToast) window.__showToast(`Failed: ${{err.message}}`, true);
+          }}
+        }}));
+        tbodyU.querySelectorAll(".p46-urg-skip").forEach(btn => btn.addEventListener("click", async () => {{
+          if (!window.location.protocol.startsWith("http")) {{
+            alert("Run serve_dashboard.py and open http://127.0.0.1:8765/ to save changes.");
+            return;
+          }}
+          const jid = Number(btn.dataset.id);
+          btn.disabled = true; btn.textContent = "Saving…";
+          try {{
+            const r = await fetch("/api/skip", {{ method: "POST", headers: {{ "Content-Type": "application/json" }}, body: JSON.stringify({{ id: jid, reason: "Skipped via Urgent Sprint Queue" }}) }});
+            const data = await r.json();
+            if (!r.ok || !data.ok) throw new Error(data.error || "Request failed");
+            const jObj = jobById.get(String(jid));
+            if (jObj) jObj.status = "SKIPPED";
+            if (window.__mainDashSync) window.__mainDashSync.updateJobStatus(jid, "SKIPPED", data.reason);
+            renderUrgentQueue();
+            if (window.__showToast) window.__showToast(`Skipped #${{jid}}`);
+          }} catch (err) {{
+            btn.disabled = false; btn.textContent = "Skip";
+            if (window.__showToast) window.__showToast(`Failed: ${{err.message}}`, true);
+          }}
+        }}));
       }};
       const fUrg = document.getElementById("f-urg-scope");
       if (fUrg) fUrg.addEventListener("change", renderUrgentQueue);
@@ -3021,39 +3167,86 @@ def _render_html(payload: dict[str, Any]) -> str:
       const jobById = new Map(jobs.map(j => [String(j.id), j]));
       const appBody = document.getElementById("p46-approvals-tbody");
       const appMsg = document.getElementById("p46-approval-msg");
-      const postApprovalAction = async (endpoint, reqId, contentHash) => {{
-        appMsg.textContent = "Submitting decision...";
+      const rebuildLatestAppMap = () => {{
+        latestAppByJob.clear();
+        approvals.forEach(a => {{
+          const k = String(a.job_id);
+          if (!latestAppByJob.has(k)) latestAppByJob.set(k, a);
+        }});
+      }};
+      const renderApprovals = (flashReqId = null) => {{
+        appBody.innerHTML = approvals.map(a => {{
+          const job = jobById.get(String(a.job_id)) || {{}};
+          const isPending = a.status === "PENDING";
+          const btns = isPending
+            ? `<button type="button" class="btn btn-primary p46-app-act" data-ep="/api/approve_request" data-id="${{a.id}}" data-hash="${{esc46(a.content_hash || "")}}">Approve</button>
+               <button type="button" class="btn p46-app-act" data-ep="/api/reject_request" data-id="${{a.id}}" data-hash="${{esc46(a.content_hash || "")}}">Reject</button>
+               <button type="button" class="btn p46-app-act" data-ep="/api/cancel_approval" data-id="${{a.id}}" data-hash="${{esc46(a.content_hash || "")}}">Cancel</button>`
+            : `<span class="muted">${{esc46(a.decided_at || "Decided")}}</span>`;
+          const clSnippet = (a.cover_letter || job.cover_letter_text || "").slice(0, 140);
+          const resName = (a.resume_path || job.resume_path || "Resume PDF").split(/[\\/]/).pop();
+          const rowCls = Number(a.id) === Number(flashReqId) ? ' class="row-flash"' : "";
+          return `<tr${{rowCls}}>
+            <td>#${{esc46(a.id)}}<div class="muted" style="font-size:11px;">Job #${{esc46(a.job_id)}}</div><div class="muted" style="font-size:10px;">v:${{esc46((a.content_hash || "").slice(0,8) || "legacy")}}</div></td>
+            <td><strong>${{esc46(job.company || "—")}}</strong><div class="muted" style="font-size:11px;">${{esc46(job.role || "—")}}</div><div class="muted" style="font-size:11px;">${{esc46(job.job_location || job.city || "—")}}</div></td>
+            <td><span class="tag">${{esc46(a.channel)}}</span><div style="font-size:11px;word-break:break-all;">${{esc46(a.target)}}</div>${{job.url ? `<a href="${{esc46(job.url)}}" target="_blank" rel="noopener" style="font-size:11px;">Job URL</a>` : ""}}</td>
+            <td style="max-width:340px;"><div style="font-weight:600;font-size:12px;">${{esc46(a.subject || "(Form Pitch)")}}</div><div class="muted" style="font-size:11px;white-space:pre-wrap;">${{esc46((a.preview_text || "").slice(0, 180))}}</div>${{clSnippet ? `<div class="muted" style="font-size:11px;margin-top:4px;"><strong>Cover Letter:</strong> ${{esc46(clSnippet)}}...</div>` : ""}}<div class="muted" style="font-size:11px;"><strong>Resume:</strong> ${{esc46(resName)}}</div></td>
+            <td><div>Score: ${{esc46(job.match_score ?? "—")}} | Exp: ${{esc46(job.experience_req || "UNKNOWN")}}</div><div class="muted" style="font-size:11px;">${{esc46(job.verification_status || "—")}}: ${{esc46((job.verification_reason || "").slice(0, 60))}}</div></td>
+            <td><span class="tag">${{esc46(a.status)}}</span><div class="muted" style="font-size:10px;">${{esc46((a.created_at || "").slice(0,16))}}</div></td>
+            <td style="display:flex;gap:4px;flex-wrap:wrap;">${{btns}}</td>
+          </tr>`;
+        }}).join("") || `<tr><td colspan="7" class="muted">No approval requests queued yet.</td></tr>`;
+        appBody.querySelectorAll(".p46-app-act").forEach(btn => btn.addEventListener("click", () => postApprovalAction(btn.dataset.ep, Number(btn.dataset.id), btn.dataset.hash, btn)));
+      }};
+      const postApprovalAction = async (endpoint, reqId, contentHash, btnEl) => {{
+        const rowEl = btnEl ? btnEl.closest("tr") : null;
+        const rowBtns = rowEl ? Array.from(rowEl.querySelectorAll(".p46-app-act")) : [];
+        const origLabel = btnEl ? btnEl.textContent : "";
+        rowBtns.forEach(b => {{ b.disabled = true; }});
+        if (btnEl) btnEl.textContent = "Saving…";
+        appMsg.textContent = `Saving decision for #${{reqId}}...`;
         try {{
           const r = await fetch(endpoint, {{ method: "POST", headers: {{ "Content-Type": "application/json" }}, body: JSON.stringify({{ request_id: reqId, content_hash: contentHash || "" }}) }});
           const data = await r.json();
           if (!r.ok || !data.ok) throw new Error(data.error || "Request failed");
-          appMsg.textContent = `Updated request #${{reqId}} -> ${{data.status}}. Refreshing...`;
-          window.location.reload();
+          const reqObj = approvals.find(x => Number(x.id) === reqId);
+          const nowStamp = new Date().toISOString().slice(0, 16).replace("T", " ");
+          if (reqObj) {{
+            reqObj.status = data.status;
+            reqObj.decided_at = nowStamp;
+          }}
+          if (data.status === "REJECTED" || data.status === "CANCELLED") {{
+            const jObj = jobById.get(String(data.job_id));
+            if (jObj) jObj.status = data.status;
+            if (window.__mainDashSync) window.__mainDashSync.updateJobStatus(data.job_id, data.status);
+          }}
+          rebuildLatestAppMap();
+          renderApprovals(reqId);
+          renderUrgentQueue();
+          appMsg.textContent = `Updated request #${{reqId}} -> ${{data.status}}`;
+          if (window.__showToast) window.__showToast(`Request #${{reqId}} -> ${{data.status}}`);
         }} catch (err) {{
+          rowBtns.forEach(b => {{ b.disabled = false; }});
+          if (btnEl) btnEl.textContent = origLabel;
           appMsg.textContent = `Action failed (run via serve_dashboard.py): ${{err.message}}`;
+          if (window.__showToast) window.__showToast(`Failed: ${{err.message}}`, true);
         }}
       }};
-      appBody.innerHTML = approvals.map(a => {{
-        const job = jobById.get(String(a.job_id)) || {{}};
-        const isPending = a.status === "PENDING";
-        const btns = isPending
-          ? `<button type="button" class="btn btn-primary p46-app-act" data-ep="/api/approve_request" data-id="${{a.id}}" data-hash="${{esc46(a.content_hash || "")}}">Approve</button>
-             <button type="button" class="btn p46-app-act" data-ep="/api/reject_request" data-id="${{a.id}}" data-hash="${{esc46(a.content_hash || "")}}">Reject</button>
-             <button type="button" class="btn p46-app-act" data-ep="/api/cancel_approval" data-id="${{a.id}}" data-hash="${{esc46(a.content_hash || "")}}">Cancel</button>`
-          : `<span class="muted">${{esc46(a.decided_at || "Decided")}}</span>`;
-        const clSnippet = (a.cover_letter || job.cover_letter_text || "").slice(0, 140);
-        const resName = (a.resume_path || job.resume_path || "Resume PDF").split(/[\\/]/).pop();
-        return `<tr>
-          <td>#${{esc46(a.id)}}<div class="muted" style="font-size:11px;">Job #${{esc46(a.job_id)}}</div><div class="muted" style="font-size:10px;">v:${{esc46((a.content_hash || "").slice(0,8) || "legacy")}}</div></td>
-          <td><strong>${{esc46(job.company || "—")}}</strong><div class="muted" style="font-size:11px;">${{esc46(job.role || "—")}}</div><div class="muted" style="font-size:11px;">${{esc46(job.job_location || job.city || "—")}}</div></td>
-          <td><span class="tag">${{esc46(a.channel)}}</span><div style="font-size:11px;word-break:break-all;">${{esc46(a.target)}}</div>${{job.url ? `<a href="${{esc46(job.url)}}" target="_blank" rel="noopener" style="font-size:11px;">Job URL</a>` : ""}}</td>
-          <td style="max-width:340px;"><div style="font-weight:600;font-size:12px;">${{esc46(a.subject || "(Form Pitch)")}}</div><div class="muted" style="font-size:11px;white-space:pre-wrap;">${{esc46((a.preview_text || "").slice(0, 180))}}</div>${{clSnippet ? `<div class="muted" style="font-size:11px;margin-top:4px;"><strong>Cover Letter:</strong> ${{esc46(clSnippet)}}...</div>` : ""}}<div class="muted" style="font-size:11px;"><strong>Resume:</strong> ${{esc46(resName)}}</div></td>
-          <td><div>Score: ${{esc46(job.match_score ?? "—")}} | Exp: ${{esc46(job.experience_req || "UNKNOWN")}}</div><div class="muted" style="font-size:11px;">${{esc46(job.verification_status || "—")}}: ${{esc46((job.verification_reason || "").slice(0, 60))}}</div></td>
-          <td><span class="tag">${{esc46(a.status)}}</span><div class="muted" style="font-size:10px;">${{esc46((a.created_at || "").slice(0,16))}}</div></td>
-          <td style="display:flex;gap:4px;flex-wrap:wrap;">${{btns}}</td>
-        </tr>`;
-      }}).join("") || `<tr><td colspan="7" class="muted">No approval requests queued yet.</td></tr>`;
-      appBody.querySelectorAll(".p46-app-act").forEach(btn => btn.addEventListener("click", () => postApprovalAction(btn.dataset.ep, Number(btn.dataset.id), btn.dataset.hash)));
+      window.__p46Sync = {{
+        updateJobStatus(jobId, newStatus) {{
+          const jObj = jobById.get(String(jobId));
+          if (jObj) {{
+            jObj.status = newStatus;
+            renderUrgentQueue();
+          }}
+        }},
+        addJob(jobObj) {{
+          jobs.unshift(jobObj);
+          jobById.set(String(jobObj.id), jobObj);
+          renderUrgentQueue();
+        }},
+      }};
+      renderApprovals();
 
       const gmBody = document.getElementById("p46-gmail-tbody");
       gmBody.innerHTML = gmailEvents.map(ev => `<tr>
@@ -3100,6 +3293,28 @@ def _render_html(payload: dict[str, Any]) -> str:
         </tr>`).join("") || `<tr><td colspan="9" class="muted">No discovery_runs telemetry recorded yet.</td></tr>`;
       }}
 
+      const openP46DetailModal = (jobId) => {{
+        const item = jobs.find(x => String(x.id) === String(jobId));
+        if (!item) return;
+        document.getElementById("p46-modal-title").textContent = `${{item.company || "Unknown"}} — ${{item.role || "Vacancy"}}`;
+        const links = [
+          item.official_company_url ? `<a href="${{esc46(item.official_company_url)}}" target="_blank" rel="noopener">Official Site</a>` : "",
+          item.career_page_url ? `<a href="${{esc46(item.career_page_url)}}" target="_blank" rel="noopener">Career Page</a>` : "",
+          item.official_listing_url ? `<a href="${{esc46(item.official_listing_url)}}" target="_blank" rel="noopener">Official Listing</a>` : "",
+          (item.application_url || item.url) ? `<a href="${{esc46(item.application_url || item.url)}}" target="_blank" rel="noopener">View Source URL</a>` : "",
+        ].filter(Boolean).join(" | ");
+        document.getElementById("p46-modal-body").innerHTML = `
+          <p><strong>Location:</strong> ${{esc46(item.job_location || item.city || "—")}} | <strong>India Remote:</strong> ${{esc46(item.india_remote_eligible || "UNKNOWN")}} | <strong>Experience:</strong> ${{esc46(item.experience_req || "UNKNOWN")}}</p>
+          <p><strong>Verification:</strong> ${{esc46(item.verification_status || "—")}} — ${{esc46(item.verification_reason || "")}}</p>
+          <p><strong>Match:</strong> ${{esc46(item.match_category || "—")}} (${{esc46(item.match_score ?? "—")}}) — ${{esc46(item.match_explanation || "")}}</p>
+          <p><strong>Links (read-only):</strong> ${{links || "—"}}</p>
+          <p><strong>Discovery Sources:</strong> ${{esc46((item.discovery_sources || []).join("; ") || item.source || "—")}}</p>
+          <p><strong>Last Checked:</strong> ${{esc46(item.last_checked_at || item.date_ist || "—")}}</p>
+          <hr style="border-color:var(--border);" />
+          <pre style="white-space:pre-wrap;font-family:inherit;font-size:12px;">${{esc46(item.jd_text || "No full job description stored yet.")}}</pre>
+        `;
+        document.getElementById("p46-detail-modal").style.display = "flex";
+      }};
       const filterIds = ["f-p46-search", "f-p46-size", "f-p46-ats", "f-p46-remote", "f-p46-exp", "f-p46-match", "f-p46-vstatus"];
       const renderP46Jobs = () => {{
         const q = (document.getElementById("f-p46-search").value || "").toLowerCase();
@@ -3110,6 +3325,7 @@ def _render_html(payload: dict[str, Any]) -> str:
         const mc = document.getElementById("f-p46-match").value;
         const vs = document.getElementById("f-p46-vstatus").value;
         const list = jobs.filter(j => {{
+          if (j.status === "SKIPPED" || j.status === "REJECTED" || j.status === "CANCELLED") return false;
           if (sz && (j.company_size || "UNKNOWN") !== sz) return false;
           if (ats && (j.ats_provider || "") !== ats) return false;
           if (rem && (j.india_remote_eligible || "UNKNOWN") !== rem) return false;
@@ -3130,28 +3346,7 @@ def _render_html(payload: dict[str, Any]) -> str:
           <td>${{esc46(j.match_category || "—")}} ${{j.match_score != null ? `(${{j.match_score}})` : ""}}</td>
           <td><button type="button" class="btn p46-open-detail" data-id="${{j.id}}">View Details</button></td>
         </tr>`).join("") || `<tr><td colspan="8" class="muted">No matching jobs.</td></tr>`;
-        tbody.querySelectorAll(".p46-open-detail").forEach(btn => btn.addEventListener("click", () => {{
-          const item = jobs.find(x => String(x.id) === btn.dataset.id);
-          if (!item) return;
-          document.getElementById("p46-modal-title").textContent = `${{item.company || "Unknown"}} — ${{item.role || "Vacancy"}}`;
-          const links = [
-            item.official_company_url ? `<a href="${{esc46(item.official_company_url)}}" target="_blank" rel="noopener">Official Site</a>` : "",
-            item.career_page_url ? `<a href="${{esc46(item.career_page_url)}}" target="_blank" rel="noopener">Career Page</a>` : "",
-            item.official_listing_url ? `<a href="${{esc46(item.official_listing_url)}}" target="_blank" rel="noopener">Official Listing</a>` : "",
-            (item.application_url || item.url) ? `<a href="${{esc46(item.application_url || item.url)}}" target="_blank" rel="noopener">View Source URL</a>` : "",
-          ].filter(Boolean).join(" | ");
-          document.getElementById("p46-modal-body").innerHTML = `
-            <p><strong>Location:</strong> ${{esc46(item.job_location || item.city || "—")}} | <strong>India Remote:</strong> ${{esc46(item.india_remote_eligible || "UNKNOWN")}} | <strong>Experience:</strong> ${{esc46(item.experience_req || "UNKNOWN")}}</p>
-            <p><strong>Verification:</strong> ${{esc46(item.verification_status || "—")}} — ${{esc46(item.verification_reason || "")}}</p>
-            <p><strong>Match:</strong> ${{esc46(item.match_category || "—")}} (${{esc46(item.match_score ?? "—")}}) — ${{esc46(item.match_explanation || "")}}</p>
-            <p><strong>Links (read-only):</strong> ${{links || "—"}}</p>
-            <p><strong>Discovery Sources:</strong> ${{esc46((item.discovery_sources || []).join("; ") || item.source || "—")}}</p>
-            <p><strong>Last Checked:</strong> ${{esc46(item.last_checked_at || item.date_ist || "—")}}</p>
-            <hr style="border-color:var(--border);" />
-            <pre style="white-space:pre-wrap;font-family:inherit;font-size:12px;">${{esc46(item.jd_text || "No full job description stored yet.")}}</pre>
-          `;
-          document.getElementById("p46-detail-modal").style.display = "flex";
-        }}));
+        tbody.querySelectorAll(".p46-open-detail").forEach(btn => btn.addEventListener("click", () => openP46DetailModal(btn.dataset.id)));
       }};
       filterIds.forEach(id => document.getElementById(id).addEventListener("input", renderP46Jobs));
       filterIds.forEach(id => document.getElementById(id).addEventListener("change", renderP46Jobs));

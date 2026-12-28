@@ -305,14 +305,17 @@ class TestPhase4And5DiscoveryVerificationMatching(unittest.TestCase):
 
         with get_conn(copy_db) as conn:
             before_cnt = conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0]
+            blocklist_cnt = conn.execute("SELECT COUNT(*) FROM skipped_blocklist").fetchone()[0]
         init_db(copy_db)
         init_db(copy_db)
         with get_conn(copy_db) as conn:
             tables = {r["name"] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             self.assertIn("companies", tables)
             self.assertIn("job_sources", tables)
+            self.assertIn("skipped_blocklist", tables)
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0], before_cnt)
-            self.assertGreaterEqual(before_cnt, 516)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM skipped_blocklist").fetchone()[0], blocklist_cnt)
+            self.assertGreaterEqual(before_cnt + blocklist_cnt, 516)
 
     def test_19_preserves_existing_application_status(self) -> None:
         insert_job_if_new(self.db_path, url="https://boards.greenhouse.io/acme/jobs/555", company="Acme", role="Flutter")

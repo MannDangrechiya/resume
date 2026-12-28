@@ -286,6 +286,8 @@ def init_db(db_path: Path) -> None:
             ("resume_path", "ALTER TABLE jobs ADD COLUMN resume_path TEXT NOT NULL DEFAULT ''"),
             ("application_answers_json", "ALTER TABLE jobs ADD COLUMN application_answers_json TEXT NOT NULL DEFAULT ''"),
             ("prepared_at", "ALTER TABLE jobs ADD COLUMN prepared_at TEXT NOT NULL DEFAULT ''"),
+            ("retry_count", "ALTER TABLE jobs ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0"),
+            ("last_error_at", "ALTER TABLE jobs ADD COLUMN last_error_at TEXT NOT NULL DEFAULT ''"),
         ]
         for col_name, ddl in job_migrations:
             if col_name not in job_cols:
@@ -423,6 +425,19 @@ def init_db(db_path: Path) -> None:
             """
         )
 
+        # Blocklist of permanently skipped URLs so discovery never re-adds them
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS skipped_blocklist (
+                url TEXT PRIMARY KEY,
+                company TEXT NOT NULL DEFAULT '',
+                role TEXT NOT NULL DEFAULT '',
+                reason TEXT NOT NULL DEFAULT '',
+                skipped_at TEXT NOT NULL
+            )
+            """
+        )
+
         run_cols = {r["name"] for r in conn.execute("PRAGMA table_info(runs)").fetchall()}
         if "qa_approved" not in run_cols:
             conn.execute("ALTER TABLE runs ADD COLUMN qa_approved INTEGER NOT NULL DEFAULT 0")
@@ -523,7 +538,14 @@ def insert_job_if_new(
     role_family: str = "flutter",
 ) -> bool:
     now = _ist_now()
+    clean_url = url.strip()
     with get_conn(db_path) as conn:
+        blocked = conn.execute(
+            "SELECT 1 FROM skipped_blocklist WHERE url = ?",
+            (clean_url,),
+        ).fetchone()
+        if blocked:
+            return False
         cur = conn.execute(
             """
             INSERT OR IGNORE INTO jobs (
@@ -532,7 +554,7 @@ def insert_job_if_new(
             ) VALUES (?, ?, ?, ?, ?, ?, ?, 'DISCOVERED', ?, ?)
             """,
             (
-                url.strip(),
+                clean_url,
                 company.strip(),
                 role.strip(),
                 source.strip(),
@@ -544,6 +566,29 @@ def insert_job_if_new(
             ),
         )
         return cur.rowcount > 0
+
+
+def purge_skipped_jobs(db_path: Path) -> int:
+    """Archive all SKIPPED jobs into skipped_blocklist and delete them from jobs."""
+    now = _ist_now()
+    with get_conn(db_path) as conn:
+        rows = conn.execute(
+            "SELECT id, url, company, role, error, qa_notes FROM jobs WHERE status = 'SKIPPED'"
+        ).fetchall()
+        if not rows:
+            return 0
+        for r in rows:
+            reason = (r["error"] or r["qa_notes"] or "Skipped").strip()
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO skipped_blocklist (url, company, role, reason, skipped_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                ((r["url"] or "").strip(), r["company"] or "", r["role"] or "", reason, now),
+            )
+        conn.execute("DELETE FROM job_sources WHERE job_id IN (SELECT id FROM jobs WHERE status = 'SKIPPED')")
+        cur = conn.execute("DELETE FROM jobs WHERE status = 'SKIPPED'")
+        return int(cur.rowcount or 0)
 
 
 def get_jobs_by_status(db_path: Path, status: str, limit: int = 50) -> list[dict[str, Any]]:
@@ -571,7 +616,8 @@ def get_pending_jobs(db_path: Path, limit: int = 50) -> list[dict[str, Any]]:
             """
             SELECT * FROM jobs
             WHERE status = 'DISCOVERED'
-            ORDER BY priority_tier ASC, COALESCE(match_score, 0) DESC, id ASC
+               OR (status = 'ERROR' AND COALESCE(retry_count, 0) < 3)
+            ORDER BY (status = 'DISCOVERED') DESC, priority_tier ASC, COALESCE(match_score, 0) DESC, id ASC
             """
         ).fetchall()
     selected: list[dict[str, Any]] = []
@@ -608,6 +654,8 @@ def update_job(
     resume_path: str | None = None,
     application_answers_json: str | None = None,
     prepared_at: str | None = None,
+    retry_count: int | None = None,
+    last_error_at: str | None = None,
 ) -> None:
     fields: list[str] = ["updated_at = ?"]
     values: list[Any] = [_ist_now()]
@@ -671,6 +719,12 @@ def update_job(
     if prepared_at is not None:
         fields.append("prepared_at = ?")
         values.append(prepared_at)
+    if retry_count is not None:
+        fields.append("retry_count = ?")
+        values.append(int(retry_count))
+    if last_error_at is not None:
+        fields.append("last_error_at = ?")
+        values.append(last_error_at)
 
     values.append(job_id)
     with get_conn(db_path) as conn:

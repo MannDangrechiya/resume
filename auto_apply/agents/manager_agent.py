@@ -80,7 +80,7 @@ class ManagerAgent:
         report_path.write_text("\n".join(lines), encoding="utf-8")
         return report_path
 
-    def run(self, *, dry_run: bool = False, discover_only: bool = False, limit: int | None = None) -> Path | None:
+    def run(self, *, dry_run: bool = False, discover_only: bool = False, prepare_only: bool = False, limit: int | None = None) -> Path | None:
         init_db(self.settings.db_path)
         run_date = datetime.now(IST).strftime("%Y-%m-%d")
 
@@ -113,12 +113,13 @@ class ManagerAgent:
         for job in pending:
             if eligible_attempted >= cap:
                 break
+            target_url = job.application_url or job.url
             try:
-                if is_low_value_listing(job.url, job.hr_email, job.source):
+                if is_low_value_listing(target_url, job.hr_email, job.source):
                     reason = "Low-value search listing or bare enterprise homepage without HR email"
                     update_job(self.settings.db_path, job.id, status="SKIPPED", error=reason)
                     processed_rows.append(
-                        {"id": job.id, "tier": job.priority_tier, "family": job.role_family, "company": job.company, "role": job.role, "url": job.url, "hr_email": job.hr_email, "score": "-", "status": "SKIPPED", "qa_notes": reason}
+                        {"id": job.id, "tier": job.priority_tier, "family": job.role_family, "company": job.company, "role": job.role, "url": target_url, "hr_email": job.hr_email, "score": "-", "status": "SKIPPED", "qa_notes": reason}
                     )
                     continue
 
@@ -126,11 +127,11 @@ class ManagerAgent:
                     reason = "Senior/Lead/Architect/2+ yr role excluded"
                     update_job(self.settings.db_path, job.id, status="SKIPPED", error=reason)
                     processed_rows.append(
-                        {"id": job.id, "tier": job.priority_tier, "family": job.role_family, "company": job.company, "role": job.role, "url": job.url, "hr_email": job.hr_email, "score": "-", "status": "SKIPPED", "qa_notes": reason}
+                        {"id": job.id, "tier": job.priority_tier, "family": job.role_family, "company": job.company, "role": job.role, "url": target_url, "hr_email": job.hr_email, "score": "-", "status": "SKIPPED", "qa_notes": reason}
                     )
                     continue
 
-                url_block = is_non_application_url(job.url)
+                url_block = is_non_application_url(target_url)
                 if url_block and (not job.hr_email or is_generic_hr_email(job.hr_email)):
                     update_job(
                         self.settings.db_path,
@@ -139,13 +140,13 @@ class ManagerAgent:
                         error=url_block,
                     )
                     processed_rows.append(
-                        {"id": job.id, "tier": job.priority_tier, "family": job.role_family, "company": job.company, "role": job.role, "url": job.url, "hr_email": job.hr_email, "score": "-", "status": "SKIPPED", "qa_notes": url_block}
+                        {"id": job.id, "tier": job.priority_tier, "family": job.role_family, "company": job.company, "role": job.role, "url": target_url, "hr_email": job.hr_email, "score": "-", "status": "SKIPPED", "qa_notes": url_block}
                     )
                     continue
 
                 effective_hr_email = (
                     ""
-                    if (is_generic_hr_email(job.hr_email) and job.url.startswith(("http://", "https://")) and not url_block)
+                    if (is_generic_hr_email(job.hr_email) and target_url.startswith(("http://", "https://")) and not url_block)
                     else job.hr_email
                 )
 
@@ -169,7 +170,7 @@ class ManagerAgent:
                 draft = self.tailor.draft(
                     company=job.company,
                     role=job.role,
-                    job_url=job.url,
+                    job_url=target_url,
                     job_snippet=job.jd_text,
                 )
                 if not draft.should_apply or draft.match_score < 5:
@@ -186,7 +187,7 @@ class ManagerAgent:
                     continue
 
                 qa_res = self.qa.review(
-                    url=job.url,
+                    url=target_url,
                     company=job.company,
                     hr_email=effective_hr_email,
                     draft=draft,
@@ -198,12 +199,12 @@ class ManagerAgent:
                     draft = self.tailor.retry_with_feedback(
                         company=job.company,
                         role=job.role,
-                        job_url=job.url,
+                        job_url=target_url,
                         draft=draft,
                         qa_errors=qa_res.errors,
                     )
                     qa_res = self.qa.review(
-                        url=job.url,
+                        url=target_url,
                         company=job.company,
                         hr_email=effective_hr_email,
                         draft=draft,
@@ -271,14 +272,15 @@ class ManagerAgent:
 
                 final_status = self.executor.execute(
                     job_id=job.id,
-                    url=job.url,
+                    url=target_url,
                     hr_email=effective_hr_email,
                     draft=draft,
                     dry_run=dry_run,
+                    prepare_only=prepare_only,
                     cover_letter=cover_letter_txt,
                     answers_json=answers_json,
                 )
-                if dry_run and final_status in ("APPLIED_EMAIL", "APPLIED_FORM"):
+                if dry_run and not prepare_only and final_status in ("APPLIED_EMAIL", "APPLIED_FORM"):
                     update_job(self.settings.db_path, job.id, status="DISCOVERED", qa_notes="Dry-run simulated")
 
                 if final_status == "APPLIED_EMAIL":
@@ -305,7 +307,15 @@ class ManagerAgent:
                     )
                     continue
                 errors += 1
-                update_job(self.settings.db_path, job.id, status="ERROR", error=msg)
+                err_ts = datetime.now(IST).strftime("%Y-%m-%d %H:%M IST")
+                update_job(
+                    self.settings.db_path,
+                    job.id,
+                    status="ERROR",
+                    error=msg,
+                    retry_count=job.retry_count + 1,
+                    last_error_at=err_ts,
+                )
                 processed_rows.append(
                     {"id": job.id, "tier": job.priority_tier, "family": job.role_family, "company": job.company, "role": job.role, "url": job.url, "hr_email": job.hr_email, "score": "-", "status": "ERROR", "qa_notes": msg}
                 )
@@ -347,7 +357,7 @@ class ManagerAgent:
             manual_emails_csv=manual_emails_csv,
             rows=processed_rows,
         )
-        if not dry_run:
+        if not dry_run and not prepare_only:
             try:
                 send_summary_email(
                     self.settings,

@@ -72,7 +72,6 @@ PREVIOUS DRAFT:
             contents=prompt,
             config=types.GenerateContentConfig(
                 response_mime_type="application/json",
-                response_schema=TailoredApplication,
                 temperature=0.2,
             ),
         )

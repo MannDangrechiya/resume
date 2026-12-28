@@ -16,7 +16,7 @@ from config import Settings
 logger = logging.getLogger(__name__)
 
 
-class TailoredApplication(BaseModel):
+class _TailoredApplicationGeminiSchema(BaseModel):
     match_score: int = Field(..., ge=1, le=10, description="Fit score 1-10 for 0-2 yr Flutter/Android roles.")
     should_apply: bool = Field(..., description="False if senior 4+ yrs or unrelated stack.")
     skip_reason: str = Field(default="", description="Reason if should_apply is False.")
@@ -33,6 +33,9 @@ class TailoredApplication(BaseModel):
         ),
     )
     cover_letter: str = Field(default="", description="Optional structured cover letter based strictly on resume facts.")
+
+
+class TailoredApplication(_TailoredApplicationGeminiSchema):
     application_answers: dict[str, str] = Field(
         default_factory=dict,
         description="Verified candidate answers only; unknown answers must remain omitted or UNKNOWN.",
@@ -223,7 +226,6 @@ Return structured JSON matching the schema:
         contents=prompt,
         config=types.GenerateContentConfig(
             response_mime_type="application/json",
-            response_schema=TailoredApplication,
             temperature=0.3,
         ),
     )

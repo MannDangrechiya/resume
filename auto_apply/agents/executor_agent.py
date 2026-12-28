@@ -87,6 +87,7 @@ class ExecutorAgent:
         draft: TailoredApplication,
         dry_run: bool = False,
         approved: bool = False,
+        prepare_only: bool = False,
         cover_letter: str = "",
         answers_json: str = "",
     ) -> str:
@@ -97,7 +98,7 @@ class ExecutorAgent:
             return "SKIPPED"
 
         resume_str = str(self.settings.resume_pdf_path)
-        if hr_email and self.settings.auto_send_emails:
+        if hr_email and (self.settings.auto_send_emails or prepare_only or (not dry_run and self.settings.require_explicit_approval)):
             current_hash = compute_application_hash(
                 channel="EMAIL",
                 target=hr_email.strip().lower(),
@@ -108,7 +109,7 @@ class ExecutorAgent:
                 answers_json=answers_json,
             )
             has_approval = approved or is_job_approved(self.settings.db_path, job_id, expected_hash=current_hash)
-            needs_approval = (not dry_run) and self.settings.require_explicit_approval and (not has_approval)
+            needs_approval = prepare_only or ((not dry_run) and self.settings.require_explicit_approval and (not has_approval)) or (not self.settings.auto_send_emails and not dry_run)
             # 1. Verify email & cooldown BEFORE creating any approval request or sending.
             # Approval alone must NEVER override failed verification/QA.
             verification = verify_email(
@@ -187,14 +188,14 @@ class ExecutorAgent:
                 answers_json=answers_json,
             )
             has_form_approval = approved or is_job_approved(self.settings.db_path, job_id, expected_hash=form_hash)
-            needs_approval = (not dry_run) and self.settings.require_explicit_approval and (not has_form_approval)
+            needs_approval = prepare_only or ((not dry_run) and self.settings.require_explicit_approval and (not has_form_approval)) or (not self.settings.auto_submit_forms and not dry_run)
             # Never submit a real form without explicit approval: preview safely when needs_approval=True
             res = apply_via_form(
                 self.settings,
                 job_id=job_id,
                 url=url,
                 message=draft.application_message,
-                dry_run=dry_run or needs_approval,
+                dry_run=dry_run or needs_approval or prepare_only,
             )
             if res.status == "FALLBACK_EMAIL" and res.fallback_email:
                 # 1. Verify fallback email BEFORE creating any approval request or sending.
@@ -234,7 +235,7 @@ class ExecutorAgent:
                         **fb_check.to_db_kwargs(),
                     )
                     return "MANUAL_REVIEW"
-                if self.settings.auto_send_emails:
+                if self.settings.auto_send_emails or prepare_only or (not dry_run and self.settings.require_explicit_approval):
                     fb_hash = compute_application_hash(
                         channel="EMAIL",
                         target=fb_check.email,
@@ -245,7 +246,7 @@ class ExecutorAgent:
                         answers_json=answers_json,
                     )
                     has_fb_approval = approved or is_job_approved(self.settings.db_path, job_id, expected_hash=fb_hash)
-                    needs_fb_approval = (not dry_run) and self.settings.require_explicit_approval and (not has_fb_approval)
+                    needs_fb_approval = prepare_only or ((not dry_run) and self.settings.require_explicit_approval and (not has_fb_approval)) or (not self.settings.auto_send_emails and not dry_run)
                     # 2. Verified fallback email must still pass explicit approval gate before sending
                     if needs_fb_approval:
                         return self._queue_for_approval(
