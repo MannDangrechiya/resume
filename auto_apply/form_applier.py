@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import re
+import urllib.parse
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -13,7 +14,12 @@ from ats_adapters import detect_adapter, detect_text_barriers, is_confirmed_subm
 from config import Settings
 from discover import is_non_application_url
 from discovery_providers import detect_ats_from_url
-from email_verifier import pick_verified_recruitment_email
+from email_verifier import (
+    CLASS_VERIFIED_RECRUITING,
+    pick_verified_recruitment_email,
+    verify_email,
+)
+from mailer import send_cold_email
 
 logger = logging.getLogger(__name__)
 
@@ -45,18 +51,92 @@ NON_SUBMIT_CONTROL_RE = re.compile(
 
 @dataclass
 class FormResult:
-    status: str  # APPLIED_FORM, NEEDS_CAPTCHA, SKIPPED, ERROR, FALLBACK_EMAIL
+    status: str  # APPLIED_FORM, APPLIED_EMAIL, NEEDS_CAPTCHA, SKIPPED, ERROR, FALLBACK_EMAIL, MANUAL_REVIEW
     proof_path: str = ""
     error: str = ""
     error_code: str = ""
     fallback_email: str = ""
 
 
-def _extract_verified_hr_email(html: str, source_url: str = "", db_path: Path | None = None) -> str:
-    if not html:
+HR_CANDIDATE_PREFIXES = ("careers", "hr", "jobs", "recruiting")
+JOB_BOARD_HOST_TOKENS = (
+    "simplyhired.",
+    "indeed.",
+    "naukri.",
+    "linkedin.",
+    "wellfound.",
+    "angel.co",
+    "glassdoor.",
+    "internshala.",
+    "instahyre.",
+    "cutshort.",
+    "foundit.",
+    "monsterindia.",
+    "shine.",
+    "unstop.",
+    "hirist.",
+)
+
+
+def _extract_domain_from_url(url: str) -> str:
+    """Extract normalized hostname/domain from a URL using urllib.parse."""
+    if not url:
         return ""
-    verified = pick_verified_recruitment_email(html, source_url=source_url, db_path=db_path, check_mx=True)
-    return verified.email if verified else ""
+    parsed = urllib.parse.urlparse(url if "://" in url else f"https://{url}")
+    host = (parsed.hostname or "").strip().lower().removeprefix("www.").rstrip(".")
+    if not host or "." not in host:
+        return ""
+    return host
+
+
+def _construct_verified_hr_email(
+    source_url: str,
+    db_path: Path | None = None,
+    company_domain: str = "",
+) -> str:
+    """Construct and verify candidate HR emails (careers@, hr@, jobs@, recruiting@) for a domain."""
+    domain = (company_domain or "").strip().lower().removeprefix("www.").rstrip(".")
+    if not domain:
+        ats_name, _slug = detect_ats_from_url(source_url)
+        if ats_name:
+            return ""
+        domain = _extract_domain_from_url(source_url)
+    if not domain or "." not in domain:
+        return ""
+    if any(tok in domain for tok in JOB_BOARD_HOST_TOKENS):
+        return ""
+
+    for prefix in HR_CANDIDATE_PREFIXES:
+        candidate = f"{prefix}@{domain}"
+        res = verify_email(
+            candidate,
+            source_url=source_url,
+            evidence="err_no_form_domain_candidate",
+            db_path=db_path,
+            check_mx=True,
+        )
+        if res.classification == CLASS_VERIFIED_RECRUITING and res.send_allowed:
+            logger.info("ERR_NO_FORM fallback verified candidate email %s for %s", res.email, source_url)
+            return res.email
+    return ""
+
+
+def _extract_verified_hr_email(
+    html: str,
+    source_url: str = "",
+    db_path: Path | None = None,
+    *,
+    include_domain_candidates: bool = False,
+    company_domain: str = "",
+) -> str:
+    if html:
+        verified = pick_verified_recruitment_email(html, source_url=source_url, db_path=db_path, check_mx=True)
+        if verified:
+            logger.info("Found verified HR email %s on page %s", verified.email, source_url)
+            return verified.email
+    if include_domain_candidates and source_url:
+        return _construct_verified_hr_email(source_url, db_path=db_path, company_domain=company_domain)
+    return ""
 
 
 def _is_auth_wall(page: Page) -> bool:
@@ -425,8 +505,16 @@ def apply_via_form(
                     if (not has_real_input or filled_count < 2)
                     else "No visible, enabled application submit button found"
                 )
-                fb_email = _extract_verified_hr_email(page_html, source_url=page.url or url, db_path=settings.db_path)
+                target_url = page.url or url
+                logger.info("ERR_NO_FORM triggered on %s (%s); attempting HR email fallback.", target_url, reason)
+                fb_email = _extract_verified_hr_email(
+                    page_html,
+                    source_url=target_url,
+                    db_path=settings.db_path,
+                    include_domain_candidates=True,
+                )
                 if fb_email:
+                    logger.info("ERR_NO_FORM fallback succeeded for %s -> routing to EMAIL (%s)", target_url, fb_email)
                     return FormResult(
                         status="FALLBACK_EMAIL",
                         proof_path=str(proof_file),
@@ -434,6 +522,7 @@ def apply_via_form(
                         fallback_email=fb_email,
                         error=f"ERR_NO_FORM: {reason} -> fallback to {fb_email}",
                     )
+                logger.warning("ERR_NO_FORM fallback failed for %s: no verified HR email found", target_url)
                 return FormResult(
                     status="SKIPPED",
                     proof_path=str(proof_file),
@@ -489,3 +578,173 @@ def apply_via_form(
             return FormResult(status="ERROR", error=msg)
         finally:
             browser.close()
+
+
+def _build_fallback_email_content(
+    settings: Settings,
+    *,
+    job_title: str = "",
+    company: str = "",
+    job_url: str = "",
+    message: str = "",
+) -> tuple[str, str]:
+    """Build default subject and body with job details for email fallback."""
+    role_label = job_title.strip() or "Software / Flutter Developer"
+    company_label = company.strip() or "your team"
+    subject = f"Application for {role_label} - {settings.applicant_name}"
+    if message.strip():
+        intro = message.strip()
+    else:
+        intro = (
+            f"I am writing to express my interest in the {role_label} position at {company_label}. "
+            f"I have {settings.experience_years} year(s) of experience and a notice period of {settings.notice_period}."
+        )
+    links = [
+        f"LinkedIn: {settings.linkedin_url}" if settings.linkedin_url else "",
+        f"GitHub: {settings.github_url}" if settings.github_url else "",
+        f"Portfolio: {settings.portfolio_url}" if settings.portfolio_url else "",
+        f"Job Reference: {job_url}" if job_url else "",
+    ]
+    links_block = "\n".join(line for line in links if line)
+    body = (
+        f"Hi Hiring Team,\n\n"
+        f"{intro}\n\n"
+        f"{links_block}\n\n"
+        f"Please find my resume attached.\n\n"
+        f"Best regards,\n{settings.applicant_name}"
+    ).strip()
+    return subject, body
+
+
+def apply_via_email(
+    settings: Settings,
+    *,
+    to_email: str,
+    job_title: str = "",
+    company: str = "",
+    job_url: str = "",
+    subject: str = "",
+    body: str = "",
+    source_url: str = "",
+    evidence: str = "err_no_form_email_fallback",
+    check_mx: bool = True,
+    dry_run: bool = False,
+) -> FormResult:
+    """Validate target HR email, generate email body with job details, and send via mailer.send_cold_email."""
+    src_url = source_url or job_url
+    verification = verify_email(
+        to_email,
+        source_url=src_url,
+        evidence=evidence,
+        db_path=settings.db_path,
+        check_mx=check_mx,
+    )
+    if verification.classification != CLASS_VERIFIED_RECRUITING or not verification.send_allowed:
+        reason = (
+            f"Email verification blocked ({verification.classification}, "
+            f"mx={verification.mx_status}): {verification.error}"
+        )
+        logger.warning("apply_via_email blocked for %s: %s", to_email, reason)
+        return FormResult(
+            status="MANUAL_REVIEW",
+            fallback_email=verification.email,
+            error_code="ERR_EMAIL_VERIFICATION_BLOCKED",
+            error=reason,
+        )
+
+    default_subject, default_body = _build_fallback_email_content(
+        settings,
+        job_title=job_title,
+        company=company,
+        job_url=job_url,
+        message=body,
+    )
+    email_subject = subject.strip() or default_subject
+    email_body = body.strip() if (subject.strip() and body.strip()) else default_body
+
+    effective_dry_run = dry_run or (not settings.auto_send_emails)
+    if effective_dry_run and not dry_run:
+        logger.info("auto_send_emails is disabled; running apply_via_email in dry-run mode for %s", verification.email)
+
+    try:
+        send_cold_email(
+            settings,
+            to_email=verification.email,
+            subject=email_subject,
+            body=email_body,
+            source_url=src_url,
+            evidence=evidence,
+            check_mx=check_mx,
+            dry_run=effective_dry_run,
+        )
+    except Exception as exc:
+        logger.warning("apply_via_email failed for %s: %s", verification.email, exc)
+        return FormResult(
+            status="MANUAL_REVIEW",
+            fallback_email=verification.email,
+            error_code="ERR_EMAIL_SEND",
+            error=str(exc),
+        )
+
+    logger.info("apply_via_email succeeded for %s (dry_run=%s)", verification.email, effective_dry_run)
+    return FormResult(
+        status="APPLIED_EMAIL",
+        fallback_email=verification.email,
+    )
+
+
+def apply_job(
+    settings: Settings,
+    *,
+    job_id: int,
+    url: str,
+    message: str,
+    job_title: str = "",
+    company: str = "",
+    company_domain: str = "",
+    email_subject: str = "",
+    email_body: str = "",
+    dry_run: bool = False,
+    cover_letter_path: Path | None = None,
+) -> FormResult:
+    """Try form submission first; on ERR_NO_FORM fall back to verified HR email and route to EMAIL channel."""
+    res = apply_via_form(
+        settings,
+        job_id=job_id,
+        url=url,
+        message=message,
+        dry_run=dry_run,
+        cover_letter_path=cover_letter_path,
+    )
+
+    fallback_email = res.fallback_email
+    if res.error_code == "ERR_NO_FORM" and not fallback_email and not is_non_application_url(url):
+        logger.info("apply_job(%s): ERR_NO_FORM without page email; checking domain candidates for %s", job_id, url)
+        fallback_email = _construct_verified_hr_email(
+            url,
+            db_path=settings.db_path,
+            company_domain=company_domain,
+        )
+
+    if (res.status == "FALLBACK_EMAIL" or res.error_code == "ERR_NO_FORM") and fallback_email:
+        logger.info("apply_job(%s): routing to EMAIL channel via %s", job_id, fallback_email)
+        email_res = apply_via_email(
+            settings,
+            to_email=fallback_email,
+            job_title=job_title,
+            company=company,
+            job_url=url,
+            subject=email_subject,
+            body=email_body or message,
+            source_url=url,
+            dry_run=dry_run,
+        )
+        if res.proof_path and not email_res.proof_path:
+            email_res.proof_path = res.proof_path
+        if email_res.status == "APPLIED_EMAIL":
+            logger.info("apply_job(%s): EMAIL fallback succeeded (%s)", job_id, fallback_email)
+        else:
+            logger.warning("apply_job(%s): EMAIL fallback failed (%s): %s", job_id, fallback_email, email_res.error)
+        return email_res
+
+    return res

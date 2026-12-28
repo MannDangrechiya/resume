@@ -13,8 +13,10 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BASE_DIR))
 
 from company_registry import (
+    auto_enrich_companies_without_ats,
     clean_registry_company_name,
     enrich_registry_batch,
+    http_probe_ats_provider,
     is_valid_official_url,
     probe_company_official_site,
     seed_registry_from_existing_jobs,
@@ -68,7 +70,9 @@ class TestPhase45CompanyRegistryAndCompletion(unittest.TestCase):
     def test_seed_registry_deduplicates_and_preserves_job_status(self) -> None:
         insert_job_if_new(self.db_path, url="https://acme.in/careers", company="Acme", role="Flutter")
         insert_job_if_new(self.db_path, url="https://acme.in/contact", company="Acme", role="Android")
-        insert_job_if_new(self.db_path, url="https://www.simplyhired.co.in/job/xyz", company="", role="Flutter")
+        # Blank company on a generic job board is now rejected at insert time
+        rejected = insert_job_if_new(self.db_path, url="https://www.simplyhired.co.in/job/xyz", company="", role="Flutter")
+        self.assertFalse(rejected)
         with get_conn(self.db_path) as conn:
             jid = conn.execute("SELECT id FROM jobs WHERE url = 'https://acme.in/careers'").fetchone()["id"]
         update_job(self.db_path, jid, status="APPLIED_EMAIL")
@@ -76,7 +80,7 @@ class TestPhase45CompanyRegistryAndCompletion(unittest.TestCase):
         s1 = seed_registry_from_existing_jobs(self.db_path)
         s2 = seed_registry_from_existing_jobs(self.db_path)
         self.assertEqual(s1["registered"], 1)
-        self.assertEqual(s1["skipped_invalid"], 1)
+        self.assertEqual(s1["skipped_invalid"], 0)
         self.assertEqual(s2["registered"], 1)  # idempotent upsert
 
         with get_conn(self.db_path) as conn:
@@ -161,6 +165,75 @@ class TestPhase45CompanyRegistryAndCompletion(unittest.TestCase):
         self.assertEqual(data["coverage_stats"]["verified_companies"], 1)
         self.assertEqual(len(data["companies"]), 1)
         self.assertEqual(data["companies"][0]["ats_provider"], "greenhouse")
+
+    def test_http_probe_ats_provider_selectors_urls_custom_and_failures(self) -> None:
+        cases = [
+            ('<div class="gh-job-card">Role</div>', "greenhouse"),
+            ('<button class="lever-apply-btn">Apply</button>', "lever"),
+            ('<div class="keka-job-card">Role</div>', "keka"),
+            ('<div class="workday-job-card">Role</div>', "workday"),
+            ('<a class="sr-apply-btn">Apply</a>', "smartrecruiters"),
+            ('<div class="zoho-job-card">Role</div>', "zohorecruit"),
+            ('<iframe src="https://boards.greenhouse.io/embed/job_app?for=acme"></iframe>', "greenhouse"),
+            ('<script src="https://jobs.lever.co/acme/embed.js"></script>', "lever"),
+            ('<a href="https://acme.keka.com/careers">Jobs</a>', "keka"),
+            ('<a href="https://acme.wd5.myworkdayjobs.com/en-US/Ext">Jobs</a>', "workday"),
+            ('<a href="https://jobs.smartrecruiters.com/Acme">Jobs</a>', "smartrecruiters"),
+            ('<a href="https://acme.zohorecruit.in/jobs/Careers">Jobs</a>', "zohorecruit"),
+            ("<html><body><h1>Careers at Acme</h1></body></html>", "custom"),
+        ]
+        for html, expected in cases:
+            mock_client = MagicMock(spec=httpx.Client)
+            mock_client.get.return_value = _mock_response("https://acme.in/careers", html)
+            self.assertEqual(http_probe_ats_provider(1, "https://acme.in/careers", client=mock_client), expected)
+
+        # Retry succeeds after transient timeout
+        retry_client = MagicMock(spec=httpx.Client)
+        retry_client.get.side_effect = [
+            httpx.ReadTimeout("timed out"),
+            _mock_response("https://acme.in/careers", '<div class="gh-job-header"></div>'),
+        ]
+        self.assertEqual(
+            http_probe_ats_provider(2, "https://acme.in/careers", retries=1, client=retry_client),
+            "greenhouse",
+        )
+        self.assertEqual(retry_client.get.call_count, 2)
+
+        # HTTP 500 / persistent error -> ''
+        err_client = MagicMock(spec=httpx.Client)
+        err_client.get.return_value = _mock_response("https://acme.in/careers", "error", status_code=500)
+        self.assertEqual(http_probe_ats_provider(3, "https://acme.in/careers", retries=0, client=err_client), "")
+
+    def test_auto_enrich_companies_without_ats_http_probe_mode(self) -> None:
+        upsert_company(self.db_path, company_domain="ghco.in", name="GH Co", official_url="https://ghco.in")
+        upsert_company(self.db_path, company_domain="customco.in", name="Custom Co", official_url="https://customco.in")
+        upsert_company(self.db_path, company_domain="downco.in", name="Down Co", official_url="https://downco.in")
+
+        def _fake_probe(cid: int, career_url: str, **kwargs: object) -> str:
+            if "ghco.in" in career_url:
+                return "greenhouse"
+            if "customco.in" in career_url:
+                return "custom"
+            return ""
+
+        with patch("company_registry.http_probe_ats_provider", side_effect=_fake_probe):
+            res = auto_enrich_companies_without_ats(self.db_path, http_probe=True, max_workers=4)
+
+        self.assertEqual(res["scanned"], 3)
+        self.assertEqual(res["enriched"], 3)
+        self.assertEqual(res["ats_detected"], 1)
+        self.assertEqual(res["custom"], 1)
+        self.assertEqual(res["failed"], 1)
+        self.assertEqual(res["career_urls_inferred"], 3)
+
+        with get_conn(self.db_path) as conn:
+            rows = {
+                r["company_domain"]: r["ats_provider"]
+                for r in conn.execute("SELECT company_domain, ats_provider FROM companies").fetchall()
+            }
+        self.assertEqual(rows["ghco.in"], "greenhouse")
+        self.assertEqual(rows["customco.in"], "custom")
+        self.assertEqual(rows["downco.in"], "")
 
 
 if __name__ == "__main__":

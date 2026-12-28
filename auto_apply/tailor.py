@@ -8,7 +8,7 @@ from pathlib import Path
 
 from google import genai
 from google.genai import types
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator, model_validator
 from pypdf import PdfReader
 
 from config import Settings
@@ -24,7 +24,7 @@ class _TailoredApplicationGeminiSchema(BaseModel):
         ...,
         description="Short, natural 3-4 line application message highlighting immediate joining and real shipped apps.",
     )
-    email_subject: str = Field(..., description="Crisp cold-email subject line.")
+    email_subject: str = Field(default="", description="Crisp cold-email subject line.")
     email_body: str = Field(
         ...,
         description=(
@@ -35,11 +35,41 @@ class _TailoredApplicationGeminiSchema(BaseModel):
     cover_letter: str = Field(default="", description="Optional structured cover letter based strictly on resume facts.")
 
 
+def fallback_email_subject(role: str = "", applicant_name: str = "") -> str:
+    """Return a deterministic fallback email subject when email_subject is missing or empty."""
+    role_clean = (role or "").strip()
+    name_clean = (applicant_name or "").strip()
+    if role_clean and name_clean:
+        return f"Application for {role_clean} - {name_clean}"
+    if role_clean:
+        return f"Application for {role_clean}"
+    if name_clean:
+        return f"Job Application - {name_clean}"
+    return "Job Application"
+
+
 class TailoredApplication(_TailoredApplicationGeminiSchema):
     application_answers: dict[str, str] = Field(
         default_factory=dict,
         description="Verified candidate answers only; unknown answers must remain omitted or UNKNOWN.",
     )
+
+    @field_validator("email_subject", mode="before")
+    @classmethod
+    def _coerce_email_subject(cls, value: object) -> str:
+        if value is None:
+            return ""
+        return str(value)
+
+    @model_validator(mode="after")
+    def _ensure_email_subject(self) -> TailoredApplication:
+        self.email_subject = self.email_subject.strip()
+        if not self.email_subject:
+            role = (self.application_answers.get("role") or "").strip()
+            applicant_name = (self.application_answers.get("applicant_name") or "").strip()
+            if role and applicant_name:
+                self.email_subject = fallback_email_subject(role, applicant_name)
+        return self
 
 
 def build_verified_application_answers(settings: Settings) -> dict[str, str]:
@@ -205,7 +235,7 @@ Return structured JSON matching the schema:
 - should_apply: true/false
 - skip_reason: short reason if false
 - application_message: 3-4 natural, human-sounding lines highlighting availability from 1 January 2027 and real shipped apps/projects (e.g., Pixovo at PrintDeed, Go Retail POS project, 6 pub.dev packages)
-- email_subject: crisp subject line (under 90 chars, no ALL-CAPS, no spam tokens)
+- email_subject: REQUIRED non-empty crisp subject line (under 90 chars, no ALL-CAPS, no spam tokens)
 - email_body: a clean, scannable multi-paragraph plain-text email using blank lines (\\n\\n) between every section — NEVER a single wall-of-text paragraph. Follow this exact structure:
   1. Greeting: `Hi <Company/Hiring Team>,`
   2. Short 1-2 line opening tailored to the company and role.
@@ -236,4 +266,15 @@ Return structured JSON matching the schema:
         data["cover_letter"] = ""
     if data.get("application_answers") is None:
         data["application_answers"] = {}
+    if not str(data.get("email_subject") or "").strip():
+        data["email_subject"] = fallback_email_subject(
+            role or "Flutter / Mobile Developer",
+            settings.applicant_name,
+        )
+        logger.warning(
+            "Gemini omitted email_subject for %s (%s); using fallback subject: %s",
+            company or "Unknown",
+            role or "Unknown",
+            data["email_subject"],
+        )
     return TailoredApplication(**data)

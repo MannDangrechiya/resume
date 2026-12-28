@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import logging
 import re
 import threading
 import time
 import urllib.parse
-from dataclasses import dataclass, field
+from collections import OrderedDict
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from bs4 import BeautifulSoup, Comment
@@ -30,6 +32,58 @@ STRICT_EMAIL_RE = re.compile(
     r"(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\.)+[A-Za-z]{2,24}$"
 )
 EMAIL_FIND_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,24}\b")
+
+logger = logging.getLogger(__name__)
+
+# Placeholder and generic local-part pattern blocked by is_valid_email / QA gate
+PLACEHOLDER_OR_GENERIC_EMAIL_RE = re.compile(
+    r"^(name|john|johndoe|test|user|example|info|contact|ceo|admin)@",
+    re.IGNORECASE,
+)
+PLACEHOLDER_ONLY_EMAIL_RE = re.compile(
+    r"^(name|john|johndoe|test|user|example)@",
+    re.IGNORECASE,
+)
+FREE_WEBMAIL_DOMAINS = frozenset(
+    {
+        "gmail.com",
+        "yahoo.com",
+        "yahoo.co.in",
+        "hotmail.com",
+        "outlook.com",
+        "live.com",
+        "aol.com",
+        "icloud.com",
+        "protonmail.com",
+        "proton.me",
+        "mail.com",
+        "yandex.com",
+        "zoho.com",
+        "rediffmail.com",
+    }
+)
+ESTABLISHED_TLDS = frozenset(
+    {
+        "com",
+        "in",
+        "org",
+        "net",
+        "io",
+        "ai",
+        "co",
+        "dev",
+        "tech",
+        "edu",
+        "gov",
+        "app",
+        "uk",
+        "us",
+        "de",
+        "au",
+        "ca",
+        "sg",
+    }
+)
 
 # Blocked placeholder / automated / non-hiring local-parts
 HARD_BLOCKED_LOCAL_PARTS = frozenset(
@@ -103,6 +157,7 @@ GENERIC_LOCAL_PREFIXES = (
     "support",
     "hello",
     "contact",
+    "ceo",
     "office",
     "general",
     "enquiry",
@@ -170,6 +225,15 @@ DEFAULT_DNS_LIFETIME = 4.0
 _DNS_CACHE_LOCK = threading.Lock()
 _DNS_CACHE: dict[str, tuple[float, tuple[str, list[str], str]]] = {}
 
+_EMAIL_VERIFICATION_CACHE_MAXSIZE = 10000
+_CACHE_MISSING = object()
+_EMAIL_VERIFICATION_CACHE_LOCK = threading.Lock()
+_VERIFY_EMAIL_CACHE: OrderedDict[tuple[str, bool, bool], VerificationResult] = OrderedDict()
+_IS_VALID_EMAIL_CACHE: OrderedDict[tuple[str, bool], bool] = OrderedDict()
+
+_BOUNCE_BLACKLIST_LOCK = threading.Lock()
+KNOWN_BOUNCE_BLACKLIST: set[str] = set()
+
 
 @dataclass(frozen=True)
 class VerificationResult:
@@ -197,9 +261,50 @@ class VerificationResult:
         }
 
 
+def clear_email_verification_cache() -> None:
+    """Clear bounded email verification caches and runtime bounce blacklist."""
+    with _EMAIL_VERIFICATION_CACHE_LOCK:
+        _VERIFY_EMAIL_CACHE.clear()
+        _IS_VALID_EMAIL_CACHE.clear()
+    with _BOUNCE_BLACKLIST_LOCK:
+        KNOWN_BOUNCE_BLACKLIST.clear()
+
+
 def clear_dns_cache() -> None:
     with _DNS_CACHE_LOCK:
         _DNS_CACHE.clear()
+    clear_email_verification_cache()
+
+
+def _cache_get(cache: OrderedDict, key: object) -> object:
+    with _EMAIL_VERIFICATION_CACHE_LOCK:
+        val = cache.get(key, _CACHE_MISSING)
+        if val is not _CACHE_MISSING:
+            cache.move_to_end(key)
+        return val
+
+
+def _cache_set(cache: OrderedDict, key: object, value: object) -> None:
+    with _EMAIL_VERIFICATION_CACHE_LOCK:
+        cache[key] = value
+        cache.move_to_end(key)
+        while len(cache) > _EMAIL_VERIFICATION_CACHE_MAXSIZE:
+            cache.popitem(last=False)
+
+
+def is_blacklisted_bounce_email(email: str, db_path: Path | None = None) -> bool:
+    """Fast O(1) in-memory bounce blacklist check backed by DB invalid_emails."""
+    clean = normalize_email(email)
+    if not clean:
+        return False
+    with _BOUNCE_BLACKLIST_LOCK:
+        if clean in KNOWN_BOUNCE_BLACKLIST:
+            return True
+    if db_path is not None and is_email_invalid(db_path, clean):
+        with _BOUNCE_BLACKLIST_LOCK:
+            KNOWN_BOUNCE_BLACKLIST.add(clean)
+        return True
+    return False
 
 
 def normalize_email(raw: str) -> str:
@@ -244,6 +349,133 @@ def is_recruiting_local_part(local_part: str) -> bool:
     if lp in RECRUITING_LOCAL_EXACT:
         return True
     return any(lp.startswith(pref) for pref in RECRUITING_LOCAL_PREFIXES)
+
+
+def is_placeholder_or_generic_email(email: str) -> bool:
+    """Return True if email matches the blocked placeholder/generic prefix pattern."""
+    clean = normalize_email(email)
+    return bool(clean and PLACEHOLDER_OR_GENERIC_EMAIL_RE.match(clean))
+
+
+def is_valid_email(email: str, check_mx: bool = True, use_cache: bool = True) -> bool:
+    """Validate email syntax, block placeholder/generic prefixes, and optionally verify MX records."""
+    clean = normalize_email(email)
+    if not clean:
+        return False
+
+    if is_blacklisted_bounce_email(clean):
+        return False
+
+    cache_key = (clean, bool(check_mx))
+    if use_cache:
+        cached = _cache_get(_IS_VALID_EMAIL_CACHE, cache_key)
+        if cached is not _CACHE_MISSING:
+            return bool(cached)
+
+    if PLACEHOLDER_OR_GENERIC_EMAIL_RE.match(clean):
+        logger.warning("Blocked placeholder/generic email: %s", clean)
+        if use_cache:
+            _cache_set(_IS_VALID_EMAIL_CACHE, cache_key, False)
+        return False
+
+    if not is_valid_syntax(clean):
+        if use_cache:
+            _cache_set(_IS_VALID_EMAIL_CACHE, cache_key, False)
+        return False
+
+    if is_blocked_email_domain(clean):
+        logger.warning("Blocked placeholder/example domain email: %s", clean)
+        if use_cache:
+            _cache_set(_IS_VALID_EMAIL_CACHE, cache_key, False)
+        return False
+
+    local_part = clean.rsplit("@", 1)[0]
+    if is_blocked_local_part(local_part) or is_generic_local_part(local_part):
+        logger.warning("Blocked non-hiring/generic local-part email: %s", clean)
+        if use_cache:
+            _cache_set(_IS_VALID_EMAIL_CACHE, cache_key, False)
+        return False
+
+    if not check_mx:
+        if use_cache:
+            _cache_set(_IS_VALID_EMAIL_CACHE, cache_key, True)
+        return True
+
+    domain = extract_domain(clean)
+    mx_status, _, _ = check_domain_mx(domain, use_cache=use_cache)
+    valid = mx_status == "MX_OK"
+    if use_cache and mx_status in ("MX_OK", "NO_MX", "NXDOMAIN", "INVALID_DOMAIN"):
+        _cache_set(_IS_VALID_EMAIL_CACHE, cache_key, valid)
+    return valid
+
+
+def email_quality_score(
+    email: str,
+    *,
+    check_mx: bool = True,
+    use_cache: bool = True,
+) -> int:
+    """Score an email 0-100 on placeholder/generic status, MX records, and domain heuristics.
+
+    Offline-safe: temporary DNS failures or disabled MX checks degrade gracefully rather
+    than crashing or zeroing out otherwise valid corporate addresses.
+    """
+    clean = normalize_email(email)
+    if not is_valid_syntax(clean):
+        return 0
+
+    if is_blacklisted_bounce_email(clean):
+        return 0
+
+    domain = extract_domain(clean)
+    if not domain or is_blocked_email_domain(clean):
+        return 0
+
+    local_part = clean.rsplit("@", 1)[0]
+    if PLACEHOLDER_ONLY_EMAIL_RE.match(clean) or is_blocked_local_part(local_part):
+        logger.warning("email_quality_score=0 for placeholder/blocked email: %s", clean)
+        return 0
+
+    is_generic = bool(PLACEHOLDER_OR_GENERIC_EMAIL_RE.match(clean) or is_generic_local_part(local_part))
+
+    score = 20  # Valid syntax + non-blocked domain
+    score += 15  # Not a placeholder / hard-blocked local-part
+    if not is_generic:
+        score += 15
+        score += 10 if is_recruiting_local_part(local_part) else 5
+
+    # Domain quality / age heuristics (offline-safe)
+    if domain in FREE_WEBMAIL_DOMAINS:
+        score += 3
+    else:
+        score += 10
+
+    labels = domain.split(".")
+    sld = labels[-2] if len(labels) >= 2 else ""
+    tld = labels[-1] if labels else ""
+    if tld in ESTABLISHED_TLDS and len(sld) >= 3 and sld.count("-") <= 1 and not sld.isdigit():
+        score += 5
+
+    # MX record check (offline-safe on transient DNS errors)
+    mx_failed_hard = False
+    if check_mx:
+        mx_status, _, _ = check_domain_mx(domain, use_cache=use_cache)
+        if mx_status == "MX_OK":
+            score += 25
+        elif mx_status in ("NO_MX", "NXDOMAIN", "INVALID_DOMAIN"):
+            mx_failed_hard = True
+        else:
+            # TIMEOUT / SERVFAIL / TEMP_FAIL / ERROR: offline-safe neutral credit
+            score += 10
+    else:
+        score += 15
+
+    if mx_failed_hard:
+        score = min(score, 35)
+    if is_generic:
+        score = min(score, 35 if not mx_failed_hard else 20)
+
+    return max(0, min(100, score))
 
 
 def has_credible_source(source_url: str, evidence: str = "") -> bool:
@@ -362,7 +594,7 @@ def verify_email(
             verified_at=now,
         )
 
-    if db_path is not None and is_email_invalid(db_path, email):
+    if is_blacklisted_bounce_email(email, db_path):
         return VerificationResult(
             email=email,
             domain=domain,
@@ -375,17 +607,32 @@ def verify_email(
             verified_at=now,
         )
 
+    credible = has_credible_source(source_url, evidence)
+    cache_key = (email, bool(check_mx), credible)
+    if use_cache:
+        cached = _cache_get(_VERIFY_EMAIL_CACHE, cache_key)
+        if cached is not _CACHE_MISSING:
+            assert isinstance(cached, VerificationResult)
+            return replace(cached, source_url=source_url, evidence=evidence or cached.evidence)
+
+    def _finish(result: VerificationResult) -> VerificationResult:
+        if use_cache and result.mx_status in ("SKIPPED", "MX_OK", "NO_MX", "NXDOMAIN", "INVALID_DOMAIN"):
+            _cache_set(_VERIFY_EMAIL_CACHE, cache_key, result)
+        return result
+
     if is_blocked_local_part(local_part):
-        return VerificationResult(
-            email=email,
-            domain=domain,
-            classification=CLASS_INVALID,
-            send_allowed=False,
-            mx_status="SKIPPED",
-            source_url=source_url,
-            evidence=evidence,
-            error=f"Blocked/placeholder/non-hiring local-part: {local_part}@",
-            verified_at=now,
+        return _finish(
+            VerificationResult(
+                email=email,
+                domain=domain,
+                classification=CLASS_INVALID,
+                send_allowed=False,
+                mx_status="SKIPPED",
+                source_url=source_url,
+                evidence=evidence,
+                error=f"Blocked/placeholder/non-hiring local-part: {local_part}@",
+                verified_at=now,
+            )
         )
 
     mx_status = "SKIPPED"
@@ -394,17 +641,19 @@ def verify_email(
     if check_mx:
         mx_status, mx_hosts, mx_error = check_domain_mx(domain, use_cache=use_cache)
         if mx_status in ("NO_MX", "NXDOMAIN", "INVALID_DOMAIN"):
-            return VerificationResult(
-                email=email,
-                domain=domain,
-                classification=CLASS_INVALID,
-                send_allowed=False,
-                mx_status=mx_status,
-                mx_hosts=mx_hosts,
-                source_url=source_url,
-                evidence=evidence,
-                error=mx_error,
-                verified_at=now,
+            return _finish(
+                VerificationResult(
+                    email=email,
+                    domain=domain,
+                    classification=CLASS_INVALID,
+                    send_allowed=False,
+                    mx_status=mx_status,
+                    mx_hosts=mx_hosts,
+                    source_url=source_url,
+                    evidence=evidence,
+                    error=mx_error,
+                    verified_at=now,
+                )
             )
         if mx_status != "MX_OK":
             # Temporary DNS failure / timeout / SERVFAIL must NEVER allow sending
@@ -421,37 +670,55 @@ def verify_email(
                 verified_at=now,
             )
 
-    credible = has_credible_source(source_url, evidence)
-
     if is_generic_local_part(local_part):
-        return VerificationResult(
-            email=email,
-            domain=domain,
-            classification=CLASS_PUBLISHED_GENERIC if credible else CLASS_UNVERIFIED,
-            send_allowed=False,
-            mx_status=mx_status,
-            mx_hosts=mx_hosts,
-            source_url=source_url,
-            evidence=evidence or "generic_mailbox",
-            error="Generic mailbox is not confirmed as recruitment-specific (manual review only)",
-            verified_at=now,
+        return _finish(
+            VerificationResult(
+                email=email,
+                domain=domain,
+                classification=CLASS_PUBLISHED_GENERIC if credible else CLASS_UNVERIFIED,
+                send_allowed=False,
+                mx_status=mx_status,
+                mx_hosts=mx_hosts,
+                source_url=source_url,
+                evidence=evidence or "generic_mailbox",
+                error="Generic mailbox is not confirmed as recruitment-specific (manual review only)",
+                verified_at=now,
+            )
         )
 
     if is_recruiting_local_part(local_part):
         if credible:
-            return VerificationResult(
+            return _finish(
+                VerificationResult(
+                    email=email,
+                    domain=domain,
+                    classification=CLASS_VERIFIED_RECRUITING,
+                    send_allowed=True,
+                    mx_status=mx_status,
+                    mx_hosts=mx_hosts,
+                    source_url=source_url,
+                    evidence=evidence or "recruiting_mailbox_on_credible_source",
+                    error="",
+                    verified_at=now,
+                )
+            )
+        return _finish(
+            VerificationResult(
                 email=email,
                 domain=domain,
-                classification=CLASS_VERIFIED_RECRUITING,
-                send_allowed=True,
+                classification=CLASS_UNVERIFIED,
+                send_allowed=False,
                 mx_status=mx_status,
                 mx_hosts=mx_hosts,
                 source_url=source_url,
-                evidence=evidence or "recruiting_mailbox_on_credible_source",
-                error="",
+                evidence=evidence,
+                error="Recruiting-style address lacks credible source URL/evidence",
                 verified_at=now,
             )
-        return VerificationResult(
+        )
+
+    return _finish(
+        VerificationResult(
             email=email,
             domain=domain,
             classification=CLASS_UNVERIFIED,
@@ -459,22 +726,10 @@ def verify_email(
             mx_status=mx_status,
             mx_hosts=mx_hosts,
             source_url=source_url,
-            evidence=evidence,
-            error="Recruiting-style address lacks credible source URL/evidence",
+            evidence=evidence or "non_recruiting_mailbox",
+            error="Address is not confirmed as recruitment-specific",
             verified_at=now,
         )
-
-    return VerificationResult(
-        email=email,
-        domain=domain,
-        classification=CLASS_UNVERIFIED,
-        send_allowed=False,
-        mx_status=mx_status,
-        mx_hosts=mx_hosts,
-        source_url=source_url,
-        evidence=evidence or "non_recruiting_mailbox",
-        error="Address is not confirmed as recruitment-specific",
-        verified_at=now,
     )
 
 

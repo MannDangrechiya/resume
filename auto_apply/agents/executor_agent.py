@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import logging
+import time
 
 from config import Settings
 from db import (
@@ -324,3 +326,119 @@ class ExecutorAgent:
 
         update_job(self.settings.db_path, job_id, status="SKIPPED", error="No valid URL or HR email")
         return "SKIPPED"
+
+    _NON_TRANSIENT_EXCEPTIONS = (PermissionError, ValueError, TypeError, KeyError)
+
+    def execute_with_retry(
+        self,
+        *,
+        job_id: int,
+        url: str,
+        hr_email: str,
+        draft: TailoredApplication,
+        dry_run: bool = False,
+        approved: bool = False,
+        prepare_only: bool = False,
+        cover_letter: str = "",
+        answers_json: str = "",
+        max_retries: int = 3,
+        base_delay: float = 0.5,
+        timeout_sec: float = 30.0,
+    ) -> str:
+        """Execute a single job submission with timeout enforcement and exponential backoff."""
+        attempts = max(0, max_retries) + 1
+        last_exc: Exception | None = None
+        for attempt in range(attempts):
+            pool = ThreadPoolExecutor(max_workers=1)
+            future = pool.submit(
+                self.execute,
+                job_id=job_id,
+                url=url,
+                hr_email=hr_email,
+                draft=draft,
+                dry_run=dry_run,
+                approved=approved,
+                prepare_only=prepare_only,
+                cover_letter=cover_letter,
+                answers_json=answers_json,
+            )
+            try:
+                return future.result(timeout=timeout_sec)
+            except self._NON_TRANSIENT_EXCEPTIONS:
+                raise
+            except Exception as exc:
+                if isinstance(exc, TimeoutError):
+                    future.cancel()
+                last_exc = exc
+                if attempt >= attempts - 1:
+                    raise
+                delay = base_delay * (2**attempt)
+                logger.warning(
+                    "Execution attempt %d/%d failed for job_id=%s (%s); retrying in %.2fs",
+                    attempt + 1,
+                    attempts,
+                    job_id,
+                    exc,
+                    delay,
+                )
+                if delay > 0:
+                    time.sleep(delay)
+            finally:
+                pool.shutdown(wait=False, cancel_futures=True)
+        assert last_exc is not None
+        raise last_exc
+
+    def execute_batch(
+        self,
+        items: list[dict],
+        *,
+        dry_run: bool = False,
+        max_workers: int = 10,
+        timeout_sec: float = 30.0,
+    ) -> list[dict]:
+        """Execute independent job submissions in parallel while preserving approval gates and dry-run safety."""
+        if not items:
+            return []
+
+        worker_count = max(1, min(max_workers, len(items)))
+        results: list[dict | None] = [None] * len(items)
+
+        def _run_item(item: dict) -> dict:
+            job_id = item["job_id"]
+            effective_dry_run = dry_run or bool(item.get("dry_run", False))
+            status = self.execute_with_retry(
+                job_id=job_id,
+                url=str(item.get("url", "")),
+                hr_email=str(item.get("hr_email", "")),
+                draft=item["draft"],
+                dry_run=effective_dry_run,
+                approved=bool(item.get("approved", False)),
+                prepare_only=bool(item.get("prepare_only", False)),
+                cover_letter=str(item.get("cover_letter", "")),
+                answers_json=str(item.get("answers_json", "")),
+                max_retries=int(item.get("max_retries", 3)),
+                base_delay=float(item.get("base_delay", 0.5)),
+                timeout_sec=float(item.get("timeout_sec", timeout_sec)),
+            )
+            return {
+                "job_id": job_id,
+                "status": status,
+                "ok": True,
+                "error": None,
+            }
+
+        with ThreadPoolExecutor(max_workers=worker_count) as pool:
+            futures = [(idx, item.get("job_id"), pool.submit(_run_item, item)) for idx, item in enumerate(items)]
+            for idx, job_id, future in futures:
+                try:
+                    results[idx] = future.result()
+                except Exception as exc:
+                    logger.warning("Batch execution failed for job_id=%s: %s", job_id, exc)
+                    results[idx] = {
+                        "job_id": job_id,
+                        "status": "ERROR",
+                        "ok": False,
+                        "error": str(exc),
+                    }
+
+        return [res for res in results if res is not None]

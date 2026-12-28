@@ -3,9 +3,11 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 
+from company_registry import auto_enrich_companies_without_ats
 from config import Settings
 from db import get_pending_jobs
-from discover import run_discovery, run_verified_discovery
+from discover import ingest_vacancies, run_discovery, run_verified_discovery
+from discovery_providers import ProviderRegistry, build_expansion_providers
 
 logger = logging.getLogger(__name__)
 
@@ -31,15 +33,43 @@ class JobCandidate:
 class ScoutAgent:
     """Discovers fresh 0-2 yr Flutter/Android/Mobile jobs and stores them in state.db."""
 
+    PROVIDER_ORDER: tuple[str, ...] = (
+        "ats_apis",
+        "official_career_pages",
+        "simplyhired_in",
+        "google_jobs",
+        "naukri",
+        "linkedin_jobs",
+    )
+
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
 
     def discover(self, max_new: int = 150) -> int:
+        logger.info("ScoutAgent starting discovery in order: %s", " -> ".join(self.PROVIDER_ORDER))
+        try:
+            enrich_summary = auto_enrich_companies_without_ats(self.settings.db_path)
+            logger.info(
+                "Pre-discovery company enrichment: scanned=%d enriched=%d",
+                enrich_summary.get("scanned", 0),
+                enrich_summary.get("enriched", 0),
+            )
+        except Exception as exc:
+            logger.warning("Pre-discovery company enrichment failed: %s", exc)
+
+        # Stage 1 & 2: ATS APIs -> Official Career Pages
         verified_inserted = 0
         try:
             res = run_verified_discovery(self.settings, exclude_irrelevant=True)
             verified_inserted = int(res.get("summary", {}).get("inserted", 0))
             for prov in res.get("providers", []):
+                logger.info(
+                    "ScoutAgent [provider=%s] scanned=%d retrieved=%d errors=%d",
+                    prov.get("provider"),
+                    int(prov.get("companies_scanned", 0)),
+                    int(prov.get("listings_retrieved", 0)),
+                    len(prov.get("errors") or []),
+                )
                 if prov.get("errors"):
                     logger.warning(
                         "Provider %s reported %d error(s): %s",
@@ -48,10 +78,44 @@ class ScoutAgent:
                         prov["errors"][:3],
                     )
         except Exception as exc:
-            logger.warning("Verified discovery failed: %s", exc)
+            logger.warning("Verified discovery (ATS APIs / Career Pages) failed: %s", exc)
             verified_inserted = 0
+
+        # Stage 3: SimplyHired
         lead_inserted = run_discovery(self.settings, max_new=max_new, include_maps_and_excel=False)
-        return verified_inserted + lead_inserted
+        logger.info("ScoutAgent [provider=simplyhired_in/leads] inserted=%d", lead_inserted)
+
+        # Stage 4: Expansion providers (Google Jobs, Naukri, LinkedIn Jobs) when configured
+        expansion_inserted = 0
+        try:
+            exp_queries = [
+                (role, loc)
+                for role in (self.settings.target_roles or ["Flutter Developer"])[:2]
+                for loc in (self.settings.target_locations or ["Ahmedabad", "India"])[:2]
+            ]
+            expansion_providers = build_expansion_providers(queries=exp_queries)
+            if expansion_providers:
+                exp_vacs, exp_stats = ProviderRegistry(expansion_providers).run_all()
+                for st in exp_stats:
+                    logger.info(
+                        "ScoutAgent [provider=%s] scanned=%d retrieved=%d errors=%d",
+                        st.provider,
+                        st.companies_scanned,
+                        st.listings_retrieved,
+                        len(st.errors),
+                    )
+                    if st.errors:
+                        logger.warning("Expansion provider %s error(s): %s", st.provider, st.errors[:3])
+                if exp_vacs:
+                    exp_summary = ingest_vacancies(self.settings.db_path, exp_vacs, exclude_irrelevant=True)
+                    expansion_inserted = int(exp_summary.get("inserted", 0))
+                    logger.info("ScoutAgent [stage=expansion] inserted=%d", expansion_inserted)
+            else:
+                logger.info("ScoutAgent [stage=expansion] skipped (no expansion providers configured)")
+        except Exception as exc:
+            logger.warning("Expansion discovery failed: %s", exc)
+
+        return verified_inserted + lead_inserted + expansion_inserted
 
     def fetch_pending(self, limit: int = 100) -> list[JobCandidate]:
         rows = get_pending_jobs(self.settings.db_path, limit=limit)

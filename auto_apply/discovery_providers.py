@@ -2,10 +2,14 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
+import threading
 import time
 import urllib.parse
 from abc import ABC, abstractmethod
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -19,6 +23,35 @@ USER_AGENT = (
     "AppleWebKit/537.36 (KHTML, like Gecko) "
     "Chrome/131.0.0.0 Safari/537.36"
 )
+
+DEFAULT_HTTP_LIMITS = httpx.Limits(max_connections=40, max_keepalive_connections=20)
+_URL_CACHE_MAX_SIZE = 512
+_URL_CACHE_LOCK = threading.Lock()
+_URL_RESPONSE_CACHE: OrderedDict[str, httpx.Response] = OrderedDict()
+
+
+def clear_url_cache() -> None:
+    """Clear the in-memory URL response cache."""
+    with _URL_CACHE_LOCK:
+        _URL_RESPONSE_CACHE.clear()
+
+
+def build_http_client(
+    *,
+    timeout: float = 15.0,
+    headers: dict[str, str] | None = None,
+    limits: httpx.Limits | None = None,
+) -> httpx.Client:
+    """Create a pooled httpx.Client with shared connection limits."""
+    merged_headers = {"User-Agent": USER_AGENT}
+    if headers:
+        merged_headers.update(headers)
+    return httpx.Client(
+        headers=merged_headers,
+        timeout=timeout,
+        follow_redirects=True,
+        limits=limits or DEFAULT_HTTP_LIMITS,
+    )
 
 
 @dataclass
@@ -102,20 +135,36 @@ def fetch_with_retry(
     max_retries: int = 2,
     base_delay: float = 0.8,
     min_interval_sec: float = 0.0,
+    use_cache: bool = True,
+    headers: dict[str, str] | None = None,
 ) -> httpx.Response:
-    """HTTP GET with bounded retry, exponential backoff, and strict TLS verification."""
+    """HTTP GET with bounded retry, exponential backoff, thread-safe response cache, and strict TLS verification."""
+    cache_key = url if (use_cache and headers is None) else ""
+    if cache_key and isinstance(client, httpx.Client):
+        with _URL_CACHE_LOCK:
+            cached = _URL_RESPONSE_CACHE.get(cache_key)
+            if cached is not None:
+                _URL_RESPONSE_CACHE.move_to_end(cache_key)
+                return cached
+
     last_exc: Exception | None = None
     delay = base_delay
     for attempt in range(max_retries + 1):
         try:
             if min_interval_sec > 0 and attempt == 0:
                 time.sleep(min_interval_sec)
-            resp = client.get(url)
+            resp = client.get(url, headers=headers) if headers else client.get(url)
             if resp.status_code in (429, 502, 503, 504) and attempt < max_retries:
                 logger.debug("Transient HTTP %d on %s; retrying in %.1fs", resp.status_code, url, delay)
                 time.sleep(delay)
                 delay *= 2
                 continue
+            if cache_key and isinstance(client, httpx.Client) and resp.status_code == 200:
+                with _URL_CACHE_LOCK:
+                    _URL_RESPONSE_CACHE[cache_key] = resp
+                    _URL_RESPONSE_CACHE.move_to_end(cache_key)
+                    while len(_URL_RESPONSE_CACHE) > _URL_CACHE_MAX_SIZE:
+                        _URL_RESPONSE_CACHE.popitem(last=False)
             return resp
         except (httpx.TimeoutException, httpx.ConnectError, httpx.ReadError) as exc:
             last_exc = exc
@@ -136,6 +185,9 @@ class DiscoveryProvider(ABC):
     @abstractmethod
     def discover(self, client: httpx.Client | None = None) -> tuple[list[DiscoveredVacancy], ProviderStats]:
         """Return discovered vacancies and provider stats without raising fatal errors."""
+
+
+BaseDiscoveryProvider = DiscoveryProvider
 
 
 class GreenhouseProvider(DiscoveryProvider):
@@ -203,7 +255,7 @@ class GreenhouseProvider(DiscoveryProvider):
         stats = ProviderStats(provider=self.name)
         vacancies: list[DiscoveredVacancy] = []
         owns_client = client is None
-        http = client or httpx.Client(headers={"User-Agent": USER_AGENT}, timeout=self.timeout, follow_redirects=True)
+        http = client or build_http_client(timeout=self.timeout)
         try:
             for board in self.boards:
                 slug = (board.get("slug") or "").strip()
@@ -306,7 +358,7 @@ class LeverProvider(DiscoveryProvider):
         stats = ProviderStats(provider=self.name)
         vacancies: list[DiscoveredVacancy] = []
         owns_client = client is None
-        http = client or httpx.Client(headers={"User-Agent": USER_AGENT}, timeout=self.timeout, follow_redirects=True)
+        http = client or build_http_client(timeout=self.timeout)
         try:
             for board in self.boards:
                 slug = (board.get("slug") or "").strip()
@@ -405,7 +457,7 @@ class AshbyProvider(DiscoveryProvider):
         stats = ProviderStats(provider=self.name)
         vacancies: list[DiscoveredVacancy] = []
         owns_client = client is None
-        http = client or httpx.Client(headers={"User-Agent": USER_AGENT}, timeout=self.timeout, follow_redirects=True)
+        http = client or build_http_client(timeout=self.timeout)
         try:
             for board in self.boards:
                 slug = (board.get("slug") or "").strip()
@@ -514,7 +566,7 @@ class SmartRecruitersProvider(DiscoveryProvider):
         stats = ProviderStats(provider=self.name)
         vacancies: list[DiscoveredVacancy] = []
         owns_client = client is None
-        http = client or httpx.Client(headers={"User-Agent": USER_AGENT}, timeout=self.timeout, follow_redirects=True)
+        http = client or build_http_client(timeout=self.timeout)
         try:
             for board in self.boards:
                 slug = (board.get("slug") or "").strip()
@@ -547,13 +599,60 @@ class SmartRecruitersProvider(DiscoveryProvider):
 
 
 class OfficialCareerPageProvider(DiscoveryProvider):
-    """Extract structured JobPosting JSON-LD and ATS links from official company career pages."""
+    """Extract structured JobPosting JSON-LD, HTML job links, and mailto HR emails from official career pages."""
 
     name = "official_career_page"
+    _MAILTO_RE = re.compile(r"mailto:([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})", re.IGNORECASE)
+    _JOB_PATH_RE = re.compile(
+        r"/(?:careers?|jobs?|open-positions?|openings?|positions?|vacancies|role|apply)/[^/?#]+",
+        re.IGNORECASE,
+    )
+    _ASSET_EXT_RE = re.compile(r"\.(?:css|js|png|jpe?g|gif|svg|webp|ico|woff2?|pdf|zip)$", re.IGNORECASE)
+    _GENERIC_NAV_TITLES = frozenset(
+        {
+            "careers",
+            "career",
+            "jobs",
+            "open positions",
+            "home",
+            "about",
+            "about us",
+            "contact",
+            "contact us",
+            "privacy policy",
+            "terms",
+            "terms of service",
+            "apply",
+            "apply now",
+            "view all",
+            "learn more",
+            "read more",
+        }
+    )
 
-    def __init__(self, sites: list[dict[str, str]], timeout: float = 10.0) -> None:
+    def __init__(self, sites: list[dict[str, str]], timeout: float = 10.0, max_workers: int = 20) -> None:
         self.sites = sites
         self.timeout = timeout
+        self.max_workers = max(1, min(20, int(max_workers)))
+
+    @classmethod
+    def _extract_hr_email(cls, soup: BeautifulSoup, raw_html: str) -> str:
+        """Extract the best HR/careers mailto email from the page using regex."""
+        candidates: list[str] = []
+        for a in soup.select('a[href^="mailto:"]'):
+            m = cls._MAILTO_RE.search(str(a.get("href") or ""))
+            if m:
+                candidates.append(m.group(1).strip().lower())
+        for m in cls._MAILTO_RE.finditer(raw_html or ""):
+            email = m.group(1).strip().lower()
+            if email not in candidates:
+                candidates.append(email)
+        if not candidates:
+            return ""
+        for email in candidates:
+            if any(k in email for k in ("hr", "career", "job", "recruit", "talent", "hiring", "people")):
+                return email
+        return candidates[0]
 
     @staticmethod
     def parse_html(
@@ -568,6 +667,7 @@ class OfficialCareerPageProvider(DiscoveryProvider):
         soup = BeautifulSoup(html or "", "html.parser")
         dom = urllib.parse.urlparse(official_url or career_url).netloc.lower().removeprefix("www.")
         comp_name = company or (dom.split(".")[0].replace("-", " ").title() if dom else "")
+        hr_email = OfficialCareerPageProvider._extract_hr_email(soup, html or "")
         out: list[DiscoveredVacancy] = []
 
         # 1. Schema.org JobPosting JSON-LD (authoritative structured data on official career pages)
@@ -618,41 +718,114 @@ class OfficialCareerPageProvider(DiscoveryProvider):
                             published_at=date_posted,
                             company_size=company_size,
                             is_mnc=is_mnc,
+                            hr_email=hr_email,
                             is_open=True,
                             source_evidence=f"jsonld_jobposting:{career_url}",
                         )
                     )
+
+        if out:
+            return out
+
+        # 2. Fallback to HTML/DOM parsing when JSON-LD JobPosting is absent
+        logger.info("No JSON-LD JobPosting found on %s; falling back to HTML/DOM parsing", career_url)
+        seen_urls: set[str] = set()
+        normalized_career = career_url.rstrip("/")
+
+        for a in soup.select("a[href]"):
+            href = str(a.get("href") or "").strip()
+            if not href or href.startswith(("mailto:", "javascript:", "tel:", "#")):
+                continue
+            full_url = urllib.parse.urljoin(career_url, href)
+            parsed = urllib.parse.urlparse(full_url)
+            if parsed.scheme not in ("http", "https"):
+                continue
+            if full_url.rstrip("/") == normalized_career:
+                continue
+            if OfficialCareerPageProvider._ASSET_EXT_RE.search(parsed.path or ""):
+                continue
+
+            ats, _ = detect_ats_from_url(full_url)
+            is_job_path = bool(OfficialCareerPageProvider._JOB_PATH_RE.search(parsed.path or ""))
+            if not is_job_path and not ats:
+                continue
+
+            title = re.sub(r"\s+", " ", a.get_text(" ", strip=True)).strip()
+            if len(title) < 3 or title.lower() in OfficialCareerPageProvider._GENERIC_NAV_TITLES:
+                continue
+
+            dedup_key = full_url.split("#")[0].rstrip("/")
+            if dedup_key in seen_urls:
+                continue
+            seen_urls.add(dedup_key)
+
+            out.append(
+                DiscoveredVacancy(
+                    company=comp_name,
+                    title=title[:160],
+                    source="official_career_html",
+                    listing_url=full_url,
+                    application_url=full_url,
+                    official_company_url=official_url or career_url,
+                    career_page_url=career_url,
+                    company_domain=dom,
+                    ats_provider=ats,
+                    company_size=company_size,
+                    is_mnc=is_mnc,
+                    hr_email=hr_email,
+                    is_open=True,
+                    source_evidence=f"html_dom_fallback:{career_url}",
+                )
+            )
+
+        if not out:
+            logger.info("No jobs found on official career page %s (hr_email=%s)", career_url, hr_email or "none")
         return out
 
     def discover(self, client: httpx.Client | None = None) -> tuple[list[DiscoveredVacancy], ProviderStats]:
         stats = ProviderStats(provider=self.name)
         vacancies: list[DiscoveredVacancy] = []
         owns_client = client is None
-        http = client or httpx.Client(headers={"User-Agent": USER_AGENT}, timeout=self.timeout, follow_redirects=True)
+        http = client or build_http_client(timeout=self.timeout)
+        valid_sites = [
+            s for s in self.sites
+            if (s.get("career_url") or s.get("official_url") or "").strip().startswith(("http://", "https://"))
+        ]
+
+        def _scan_site(site: dict[str, str]) -> tuple[str, list[DiscoveredVacancy], str]:
+            career_url = (site.get("career_url") or site.get("official_url") or "").strip()
+            try:
+                resp = fetch_with_retry(http, career_url)
+                if resp.status_code != 200 or "text/html" not in resp.headers.get("content-type", ""):
+                    return career_url, [], f"{career_url}: HTTP {resp.status_code}"
+                parsed = self.parse_html(
+                    resp.text,
+                    career_url=str(resp.url),
+                    company=site.get("company", ""),
+                    official_url=site.get("official_url", ""),
+                    company_size=site.get("company_size", "UNKNOWN"),
+                    is_mnc=bool(site.get("is_mnc", False)),
+                )
+                return career_url, parsed, ""
+            except Exception as exc:
+                return career_url, [], f"{career_url}: {exc}"
+
         try:
-            for site in self.sites:
-                career_url = (site.get("career_url") or site.get("official_url") or "").strip()
-                if not career_url.startswith(("http://", "https://")):
-                    continue
+            if client is None and self.max_workers > 1 and len(valid_sites) > 1:
+                workers = min(self.max_workers, len(valid_sites))
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    results = list(pool.map(_scan_site, valid_sites))
+            else:
+                results = [_scan_site(s) for s in valid_sites]
+
+            for _career_url, parsed, err in results:
                 stats.companies_scanned += 1
-                try:
-                    resp = fetch_with_retry(http, career_url)
-                    if resp.status_code != 200 or "text/html" not in resp.headers.get("content-type", ""):
-                        stats.errors.append(f"{career_url}: HTTP {resp.status_code}")
-                        continue
-                    parsed = self.parse_html(
-                        resp.text,
-                        career_url=str(resp.url),
-                        company=site.get("company", ""),
-                        official_url=site.get("official_url", ""),
-                        company_size=site.get("company_size", "UNKNOWN"),
-                        is_mnc=bool(site.get("is_mnc", False)),
-                    )
-                    vacancies.extend(parsed)
-                    stats.listings_retrieved += len(parsed)
-                    stats.last_success_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-                except Exception as exc:
-                    stats.errors.append(f"{career_url}: {exc}")
+                if err:
+                    stats.errors.append(err)
+                    continue
+                vacancies.extend(parsed)
+                stats.listings_retrieved += len(parsed)
+                stats.last_success_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         finally:
             if owns_client:
                 http.close()
@@ -683,14 +856,14 @@ class SimplyHiredProvider(DiscoveryProvider):
         timeout: float = 15.0,
         delay_seconds: float = 0.2,
         skip_urls: set[str] | None = None,
-        max_workers: int = 6,
+        max_workers: int = 20,
     ) -> None:
         self.queries = list(queries)
         self.max_details = max(1, int(max_details))
         self.timeout = timeout
         self.delay_seconds = delay_seconds
         self.skip_urls = {u.strip() for u in (skip_urls or set()) if u}
-        self.max_workers = max(1, int(max_workers))
+        self.max_workers = max(1, min(20, int(max_workers)))
 
     @staticmethod
     def parse_search_html(
@@ -881,7 +1054,7 @@ class SimplyHiredProvider(DiscoveryProvider):
 
         stats = ProviderStats(provider=self.name)
         owns_client = client is None
-        http = client or httpx.Client(headers={"User-Agent": USER_AGENT}, timeout=self.timeout, follow_redirects=True)
+        http = client or build_http_client(timeout=self.timeout)
         cards_by_url: dict[str, dict[str, Any]] = {}
 
         def _fetch_search(role: str, loc: str) -> tuple[str, str, int, str, str]:
@@ -1066,7 +1239,7 @@ class KekaProvider(DiscoveryProvider):
         stats = ProviderStats(provider=self.name)
         vacancies: list[DiscoveredVacancy] = []
         owns_client = client is None
-        http = client or httpx.Client(headers={"User-Agent": USER_AGENT}, timeout=self.timeout, follow_redirects=True)
+        http = client or build_http_client(timeout=self.timeout)
         try:
             for board in self.boards:
                 slug = (board.get("slug") or "").strip()
@@ -1134,3 +1307,68 @@ class ProviderRegistry:
                 logger.warning("Provider %s failed (isolated): %s", provider.name, exc)
                 all_stats.append(ProviderStats(provider=provider.name, errors=[str(exc)]))
         return all_vacancies, all_stats
+
+
+EXPANSION_PROVIDERS: tuple[str, ...] = ("google_jobs", "naukri", "linkedin_jobs")
+
+
+def build_expansion_providers(
+    queries: list[tuple[str, str]] | None = None,
+    *,
+    include_naukri: bool | None = None,
+    naukri_rate_limit_sec: float = 5.0,
+) -> list[DiscoveryProvider]:
+    """Build configured expansion providers without triggering unconfigured live calls."""
+    from google_jobs_provider import GoogleJobsProvider
+    from linkedin_jobs_provider import LinkedInJobsProvider
+    from naukri_provider import NaukriProvider
+
+    providers: list[DiscoveryProvider] = []
+    if os.getenv("SERPAPI_KEY") or os.getenv("GOOGLE_JOBS_API_KEY"):
+        providers.append(GoogleJobsProvider(queries=queries))
+
+    naukri_enabled = (
+        include_naukri
+        if include_naukri is not None
+        else os.getenv("ENABLE_NAUKRI_DISCOVERY", "").strip().lower() in ("1", "true", "yes")
+    )
+    if naukri_enabled:
+        providers.append(NaukriProvider(queries=queries, rate_limit_sec=naukri_rate_limit_sec))
+
+    if os.getenv("LINKEDIN_ACCESS_TOKEN"):
+        providers.append(LinkedInJobsProvider(queries=queries))
+
+    return providers
+
+
+def build_default_providers(
+    *,
+    greenhouse_boards: list[dict[str, str]] | None = None,
+    lever_boards: list[dict[str, str]] | None = None,
+    ashby_boards: list[dict[str, str]] | None = None,
+    smartrecruiters_boards: list[dict[str, str]] | None = None,
+    keka_boards: list[dict[str, str]] | None = None,
+    career_sites: list[dict[str, str]] | None = None,
+    simplyhired_queries: list[tuple[str, str]] | None = None,
+    expansion_queries: list[tuple[str, str]] | None = None,
+    include_expansion: bool = False,
+) -> list[DiscoveryProvider]:
+    """Build providers in priority order: ATS APIs -> Career Pages -> SimplyHired -> Expansion."""
+    providers: list[DiscoveryProvider] = []
+    if greenhouse_boards:
+        providers.append(GreenhouseProvider(greenhouse_boards))
+    if lever_boards:
+        providers.append(LeverProvider(lever_boards))
+    if ashby_boards:
+        providers.append(AshbyProvider(ashby_boards))
+    if smartrecruiters_boards:
+        providers.append(SmartRecruitersProvider(smartrecruiters_boards))
+    if keka_boards:
+        providers.append(KekaProvider(keka_boards))
+    if career_sites:
+        providers.append(OfficialCareerPageProvider(career_sites))
+    if simplyhired_queries:
+        providers.append(SimplyHiredProvider(simplyhired_queries))
+    if include_expansion:
+        providers.extend(build_expansion_providers(queries=expansion_queries))
+    return providers

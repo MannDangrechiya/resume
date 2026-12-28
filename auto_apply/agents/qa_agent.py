@@ -18,6 +18,10 @@ from email_verifier import (
     CLASS_INVALID,
     CLASS_PUBLISHED_GENERIC,
     CLASS_VERIFIED_RECRUITING,
+    email_quality_score,
+    is_blacklisted_bounce_email,
+    is_placeholder_or_generic_email,
+    normalize_email,
     verify_email,
 )
 from tailor import TailoredApplication, call_gemini_with_retry
@@ -36,6 +40,10 @@ MANUAL_REVIEW_EMAIL_PREFIXES = ("info@", "admin@", "sales@", "support@", "hello@
 HARD_BLOCKED_EMAIL_PREFIXES = ("noreply@", "no-reply@")
 BLOCKED_EMAIL_PREFIXES = HARD_BLOCKED_EMAIL_PREFIXES + MANUAL_REVIEW_EMAIL_PREFIXES
 SPAM_TOKEN_RE = re.compile(r"\b(FREE|URGENT|ACT NOW|GUARANTEED|CLICK HERE|100%|WINNER)\b|!!!|\$\$\$")
+ROLE_KEYWORD_RE = re.compile(r"flutter|android|mobile|developer", re.IGNORECASE)
+FLUTTER_RE = re.compile(r"flutter", re.IGNORECASE)
+EXPERIENCE_OR_JOINER_RE = re.compile(r"1 |1\+|1-year|1 year|2027|immediate", re.IGNORECASE)
+PORTFOLIO_LINK_RE = re.compile(r"github\.com|linkedin\.com|https?://", re.IGNORECASE)
 
 
 def is_generic_hr_email(hr_email: str) -> bool:
@@ -59,9 +67,18 @@ class QAResult:
     errors: list[str]
     severity: str  # "NONE", "MEDIUM", "HIGH"
     manual_review: bool = False
+    email_quality_score: int | None = None
+    qa_notes: str = ""
 
     def to_dict(self) -> dict:
-        return {"approved": self.approved, "errors": self.errors, "severity": self.severity, "manual_review": self.manual_review}
+        return {
+            "approved": self.approved,
+            "errors": self.errors,
+            "severity": self.severity,
+            "manual_review": self.manual_review,
+            "email_quality_score": self.email_quality_score,
+            "qa_notes": self.qa_notes,
+        }
 
 
 class QAAgent:
@@ -112,9 +129,15 @@ class QAAgent:
                 errors.append(f"Placeholder detected matching pattern: {pat.pattern}")
         return errors
 
-    def _check_hr_email(self, hr_email: str, url: str = "") -> tuple[list[str], bool]:
+    def _check_hr_email(self, hr_email: str, url: str = "") -> tuple[list[str], bool, int | None]:
         if not hr_email:
-            return [], False
+            return [], False, None
+        if is_blacklisted_bounce_email(hr_email, self.settings.db_path):
+            clean_email = normalize_email(hr_email)
+            return [
+                f"Invalid/bounced HR email routed to MANUAL_REVIEW: {clean_email} (Email previously bounced or marked invalid: {clean_email}; email_quality_score=0/100)"
+            ], True, 0
+        quality_score = email_quality_score(hr_email, check_mx=True, use_cache=True)
         has_direct_form = url.strip().startswith(("http://", "https://")) and is_non_application_url(url) is None
         res = verify_email(
             hr_email,
@@ -122,23 +145,40 @@ class QAAgent:
             evidence="direct_form_page" if has_direct_form else ("curated_verified" if not url else ""),
             db_path=self.settings.db_path,
             check_mx=True,
+            use_cache=True,
         )
-        if res.classification == CLASS_VERIFIED_RECRUITING and res.send_allowed:
-            return [], False
+        if is_placeholder_or_generic_email(hr_email):
+            is_generic_cls = res.classification == CLASS_PUBLISHED_GENERIC
+            return [
+                f"Blocked placeholder/generic HR email ({res.email}, email_quality_score={quality_score}/100)"
+            ], is_generic_cls and not has_direct_form, quality_score
         if res.classification == CLASS_BOUNCED:
-            return [f"Invalid/bounced HR email routed to MANUAL_REVIEW: {res.email} ({res.error})"], True
+            return [
+                f"Invalid/bounced HR email routed to MANUAL_REVIEW: {res.email} ({res.error}; email_quality_score={quality_score}/100)"
+            ], True, quality_score
+        if res.classification == CLASS_INVALID:
+            return [
+                f"Invalid HR email ({res.classification}, mx={res.mx_status}, email_quality_score={quality_score}/100): {res.email} - {res.error}"
+            ], False, quality_score
+        if quality_score < 50:
+            is_generic_cls = res.classification == CLASS_PUBLISHED_GENERIC
+            return [
+                f"Low-quality HR email rejected (email_quality_score={quality_score}/100 < 50, {res.classification}): {res.email}"
+            ], is_generic_cls and not has_direct_form, quality_score
+        if res.classification == CLASS_VERIFIED_RECRUITING and res.send_allowed:
+            return [], False, quality_score
         if res.classification == CLASS_PUBLISHED_GENERIC:
             if has_direct_form:
-                return [], False
-            return [f"Generic role mailbox ({res.classification}) routed to MANUAL_REVIEW: {res.email}"], True
-        if res.classification == CLASS_INVALID:
-            if has_direct_form and res.mx_status == "SKIPPED" and "local-part" in res.error:
-                return [], False
-            return [f"Invalid HR email ({res.classification}, mx={res.mx_status}): {res.email} - {res.error}"], False
+                return [], False, quality_score
+            return [
+                f"Generic role mailbox ({res.classification}, email_quality_score={quality_score}/100) routed to MANUAL_REVIEW: {res.email}"
+            ], True, quality_score
         # UNVERIFIED (including temporary DNS failures, timeouts, SERVFAIL, unknown local-part)
         if has_direct_form:
-            return [], False
-        return [f"Unverified HR email ({res.classification}, mx={res.mx_status}) routed to MANUAL_REVIEW: {res.email} - {res.error}"], True
+            return [], False, quality_score
+        return [
+            f"Unverified HR email ({res.classification}, mx={res.mx_status}, email_quality_score={quality_score}/100) routed to MANUAL_REVIEW: {res.email} - {res.error}"
+        ], True, quality_score
 
     def _gemini_factuality_audit(self, resume_text: str, draft: TailoredApplication) -> list[str]:
         if not self.settings.gemini_api_key:
@@ -205,7 +245,7 @@ EMAIL BODY:
             route_manual_review = True
 
         # 3. HR email & URL validation
-        email_errs, email_manual = self._check_hr_email(hr_email, url=url)
+        email_errs, email_manual, email_score = self._check_hr_email(hr_email, url=url)
         errors.extend(email_errs)
         if email_manual:
             route_manual_review = True
@@ -232,12 +272,11 @@ EMAIL BODY:
         if len(body) < 80 or "\n" not in body:
             errors.append("Email body must be formatted across multiple lines/paragraphs.")
 
-        low_body = body.lower()
-        if not any(k in low_body for k in ("flutter", "android", "mobile", "developer")):
+        if not ROLE_KEYWORD_RE.search(body):
             errors.append("Email body must mention the target role (Flutter/Android/Mobile).")
-        if not ("flutter" in low_body and any(k in low_body for k in ("1 ", "1+", "1-year", "1 year", "2027", "immediate"))):
+        if not (FLUTTER_RE.search(body) and EXPERIENCE_OR_JOINER_RE.search(body)):
             errors.append("Email body must include 1-year Flutter / immediate-joiner (or Jan 2027) summary.")
-        if not any(k in low_body for k in ("github.com", "linkedin.com", "http://", "https://")):
+        if not PORTFOLIO_LINK_RE.search(body):
             errors.append("Email body must include portfolio/GitHub/LinkedIn link.")
 
         # 6. Gemini factuality audit (only if deterministic checks passed or if requested)
@@ -247,8 +286,16 @@ EMAIL BODY:
             except Exception as exc:
                 errors.append(f"Gemini factuality audit failed: {exc}")
 
+        score_note = f"email_quality_score={email_score}/100" if email_score is not None else ""
         if not errors:
-            return QAResult(approved=True, errors=[], severity="NONE", manual_review=False)
+            return QAResult(
+                approved=True,
+                errors=[],
+                severity="NONE",
+                manual_review=False,
+                email_quality_score=email_score,
+                qa_notes=score_note,
+            )
         severity = (
             "HIGH"
             if any(
@@ -258,4 +305,14 @@ EMAIL BODY:
             )
             else "MEDIUM"
         )
-        return QAResult(approved=False, errors=errors, severity=severity, manual_review=route_manual_review)
+        notes = "; ".join(errors)
+        if score_note and score_note not in notes:
+            notes = f"{notes}; {score_note}" if notes else score_note
+        return QAResult(
+            approved=False,
+            errors=errors,
+            severity=severity,
+            manual_review=route_manual_review,
+            email_quality_score=email_score,
+            qa_notes=notes,
+        )

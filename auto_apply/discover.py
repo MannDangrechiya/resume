@@ -12,7 +12,7 @@ from playwright.sync_api import sync_playwright
 
 from company_discovery import discover_google_maps_companies
 from config import Settings
-from db import insert_job_if_new
+from db import extract_company_from_url, insert_job_if_new
 
 logger = logging.getLogger(__name__)
 
@@ -435,14 +435,15 @@ def _scrape_public_boards(
                                 continue
                             if source == "naukri" and "/job-listings-" not in full_url:
                                 continue
+                            company_name = extract_company_from_url(full_url)
                             discovered.append(
                                 {
                                     "url": full_url,
-                                    "company": "",
+                                    "company": company_name,
                                     "role": title[:120],
                                     "source": source,
                                     "hr_email": "",
-                                    "priority_tier": classify_priority_tier(full_url, "", f"{loc} {title}"),
+                                    "priority_tier": classify_priority_tier(full_url, company_name, f"{loc} {title}"),
                                     "role_family": classify_role_family(title),
                                 }
                             )
@@ -610,6 +611,12 @@ def ingest_vacancies(
 
     for vac in vacancies:
         summary["processed"] += 1
+        if not (vac.company or "").strip():
+            extracted_co = extract_company_from_url(
+                vac.official_company_url or vac.career_page_url or vac.listing_url
+            )
+            if extracted_co:
+                vac.company = extracted_co
         dup_id = dedup.find_duplicate(vac)
         is_dup = dup_id is not None
 

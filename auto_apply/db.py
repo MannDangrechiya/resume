@@ -3,6 +3,7 @@ from __future__ import annotations
 import csv
 import hashlib
 import json
+import logging
 import re
 import sqlite3
 from contextlib import contextmanager
@@ -11,6 +12,8 @@ from pathlib import Path
 from typing import Any, Iterator
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+logger = logging.getLogger(__name__)
 
 try:
     IST = ZoneInfo("Asia/Kolkata")
@@ -526,6 +529,197 @@ def backfill_confirmed_bounces(db_path: Path) -> list[dict[str, Any]]:
     return updated
 
 
+_GENERIC_URL_SUBDOMAINS = frozenset({
+    "www", "jobs", "job", "careers", "career", "apply", "hire", "hiring",
+    "boards", "job-boards", "app", "api", "portal", "talent", "work",
+    "join", "hr", "wd1", "wd2", "wd3", "wd4", "wd5",
+})
+
+_PATH_ATS_HOSTS = frozenset({
+    "boards.greenhouse.io",
+    "job-boards.greenhouse.io",
+    "jobs.lever.co",
+    "jobs.ashbyhq.com",
+    "jobs.smartrecruiters.com",
+    "careers.smartrecruiters.com",
+    "apply.workable.com",
+})
+
+_SUBDOMAIN_ATS_SUFFIXES = (
+    "greenhouse.io",
+    "lever.co",
+    "ashbyhq.com",
+    "workable.com",
+    "breezy.hr",
+    "recruitee.com",
+    "keka.com",
+    "darwinbox.in",
+    "darwinbox.com",
+    "myworkdayjobs.com",
+    "bamboohr.com",
+    "applytojob.com",
+    "pinpointhq.com",
+    "teamtailor.com",
+    "rippling-ats.com",
+    "personio.de",
+    "personio.com",
+    "zohorecruit.com",
+    "zohorecruit.in",
+    "freshteam.com",
+    "greythr.com",
+)
+
+_GENERIC_JOB_BOARDS = (
+    "simplyhired.com",
+    "simplyhired.co.in",
+    "indeed.com",
+    "naukri.com",
+    "linkedin.com",
+    "glassdoor.com",
+    "glassdoor.co.in",
+    "monster.com",
+    "foundit.in",
+    "shine.com",
+    "timesjobs.com",
+    "internshala.com",
+    "wellfound.com",
+    "angel.co",
+    "cutshort.io",
+    "instahyre.com",
+    "hirist.tech",
+    "hirist.com",
+    "hirect.in",
+    "apna.co",
+    "workindia.in",
+    "ziprecruiter.com",
+    "dice.com",
+    "upwork.com",
+    "freelancer.com",
+    "fiverr.com",
+    "remotive.com",
+    "weworkremotely.com",
+    "remoteok.com",
+    "turing.com",
+    "toptal.com",
+    "arc.dev",
+    "freshersworld.com",
+    "ambitionbox.com",
+    "google.com",
+    "bing.com",
+    "duckduckgo.com",
+    "facebook.com",
+    "twitter.com",
+    "x.com",
+    "instagram.com",
+    "youtube.com",
+    "github.com",
+    "gitlab.com",
+    "bit.ly",
+    "tinyurl.com",
+    "t.co",
+    "lnkd.in",
+    "localhost",
+)
+
+_MULTIPART_TLDS = frozenset({
+    "co.in", "co.uk", "com.au", "com.br", "org.in", "net.in",
+    "co.za", "co.jp", "ac.in", "gov.in", "edu.in", "com.sg",
+    "com.hk", "co.nz",
+})
+
+
+def _normalize_text(value: str) -> str:
+    return re.sub(r"\s+", " ", (value or "").strip().lower()).strip()
+
+
+def _extract_host_domain(url: str) -> str:
+    raw = (url or "").strip().lower()
+    if not raw or any(ch.isspace() for ch in raw):
+        return ""
+    if "://" not in raw:
+        if "." not in raw or raw.startswith(("mailto:", "javascript:", "tel:", "data:")):
+            return ""
+        raw = f"https://{raw}"
+    try:
+        parsed = urlparse(raw)
+    except ValueError:
+        return ""
+    if parsed.scheme.lower() not in ("http", "https"):
+        return ""
+    return (parsed.netloc or "").split(":")[0].lower().removeprefix("www.").strip(".")
+
+
+def extract_company_from_url(url: str) -> str:
+    """Extract a clean company name from a URL's subdomain/root domain or ATS path.
+
+    Returns "" if the URL is invalid or points to a generic job board without company info.
+    """
+    raw = (url or "").strip()
+    if not raw or any(ch.isspace() for ch in raw):
+        return ""
+    if "://" not in raw:
+        if "." not in raw or raw.startswith(("mailto:", "javascript:", "tel:", "data:")):
+            return ""
+        raw_for_parse = f"https://{raw}"
+    else:
+        raw_for_parse = raw
+
+    try:
+        parsed = urlparse(raw_for_parse)
+    except ValueError:
+        return ""
+    if parsed.scheme.lower() not in ("http", "https"):
+        return ""
+
+    host = (parsed.netloc or "").split(":")[0].lower().removeprefix("www.").strip(".")
+    if not host or "." not in host:
+        return ""
+
+    # 1. Path-based ATS boards (e.g., boards.greenhouse.io/acme/jobs/123)
+    if host in _PATH_ATS_HOSTS:
+        segments = [s for s in (parsed.path or "").split("/") if s]
+        if segments:
+            seg = re.sub(r"[^a-z0-9]+", " ", segments[0].lower()).strip()
+            if len(seg) >= 2 and not seg.isdigit() and seg not in _GENERIC_URL_SUBDOMAINS and seg not in ("embed", "v1", "search"):
+                return seg
+        return ""
+
+    # 2. Subdomain-based ATS hosts (e.g., acme.greenhouse.io)
+    for ats in _SUBDOMAIN_ATS_SUFFIXES:
+        if host == ats:
+            return ""
+        if host.endswith(f".{ats}"):
+            sub = host[: -(len(ats) + 1)]
+            parts = [p for p in sub.split(".") if p and p not in _GENERIC_URL_SUBDOMAINS]
+            if parts:
+                clean = re.sub(r"[^a-z0-9]+", " ", parts[0].lower()).strip()
+                if len(clean) >= 2 and not clean.isdigit():
+                    return clean
+            return ""
+
+    # 3. Generic job boards / aggregators without company info
+    for gb in _GENERIC_JOB_BOARDS:
+        if host == gb or host.endswith(f".{gb}"):
+            return ""
+
+    # 4. Standard company domain (e.g., https://www.company.com/careers -> 'company')
+    labels = [lbl for lbl in host.split(".") if lbl]
+    while len(labels) > 2 and labels[0] in _GENERIC_URL_SUBDOMAINS:
+        labels.pop(0)
+
+    if len(labels) >= 3 and f"{labels[-2]}.{labels[-1]}" in _MULTIPART_TLDS:
+        root_label = labels[-3]
+    elif len(labels) >= 2:
+        root_label = labels[-2]
+    else:
+        return ""
+
+    clean = re.sub(r"[^a-z0-9]+", " ", root_label.lower()).strip()
+    if len(clean) < 2 or clean.isdigit() or clean in _GENERIC_URL_SUBDOMAINS:
+        return ""
+    return clean
+
+
 def insert_job_if_new(
     db_path: Path,
     *,
@@ -538,7 +732,18 @@ def insert_job_if_new(
     role_family: str = "flutter",
 ) -> bool:
     now = _ist_now()
-    clean_url = url.strip()
+    clean_url = (url or "").strip()
+    clean_company = (company or "").strip()
+    if not clean_company:
+        clean_company = extract_company_from_url(clean_url)
+    if not clean_company:
+        logger.warning("Rejecting job with empty company (url=%s, role=%s)", clean_url, role)
+        return False
+
+    norm_company = _normalize_text(clean_company)
+    norm_role = _normalize_text(role)
+    domain = _extract_host_domain(clean_url)
+
     with get_conn(db_path) as conn:
         blocked = conn.execute(
             "SELECT 1 FROM skipped_blocklist WHERE url = ?",
@@ -546,6 +751,24 @@ def insert_job_if_new(
         ).fetchone()
         if blocked:
             return False
+
+        existing_rows = conn.execute(
+            "SELECT id, company, role, url, company_domain FROM jobs WHERE COALESCE(TRIM(company), '') != ''"
+        ).fetchall()
+        for r in existing_rows:
+            r_company = _normalize_text(str(r["company"] or ""))
+            r_role = _normalize_text(str(r["role"] or ""))
+            r_domain = _normalize_text(str(r["company_domain"] or "")) or _extract_host_domain(str(r["url"] or ""))
+            if r_company == norm_company and r_role == norm_role and r_domain == domain:
+                logger.info(
+                    "Skipping duplicate job (%s, %s, %s) matching job id=%s",
+                    norm_company,
+                    norm_role,
+                    domain,
+                    r["id"],
+                )
+                return False
+
         cur = conn.execute(
             """
             INSERT OR IGNORE INTO jobs (
@@ -555,7 +778,7 @@ def insert_job_if_new(
             """,
             (
                 clean_url,
-                company.strip(),
+                clean_company,
                 role.strip(),
                 source.strip(),
                 hr_email.strip(),
@@ -566,6 +789,71 @@ def insert_job_if_new(
             ),
         )
         return cur.rowcount > 0
+
+
+def cleanup_blank_companies(db_path: Path, dry_run: bool = False) -> dict[str, int]:
+    """Backfill or remove jobs with blank/NULL company names.
+
+    For each row with company = '' or company IS NULL:
+    - Try extract_company_from_url(url).
+    - If extracted and not a duplicate (normalized_company, normalized_role, company_domain), update company.
+    - Otherwise delete the duplicate or unrecoverable row.
+    """
+    now = _ist_now()
+    counts = {
+        "scanned": 0,
+        "updated": 0,
+        "duplicates_removed": 0,
+        "unrecoverable_removed": 0,
+    }
+    with get_conn(db_path) as conn:
+        existing_rows = conn.execute(
+            "SELECT company, role, url, company_domain FROM jobs WHERE COALESCE(TRIM(company), '') != ''"
+        ).fetchall()
+        existing_keys: set[tuple[str, str, str]] = set()
+        for r in existing_rows:
+            k = (
+                _normalize_text(str(r["company"] or "")),
+                _normalize_text(str(r["role"] or "")),
+                _normalize_text(str(r["company_domain"] or "")) or _extract_host_domain(str(r["url"] or "")),
+            )
+            existing_keys.add(k)
+
+        blank_rows = conn.execute(
+            "SELECT id, url, role, company_domain FROM jobs WHERE company IS NULL OR TRIM(company) = '' ORDER BY id ASC"
+        ).fetchall()
+
+        for r in blank_rows:
+            counts["scanned"] += 1
+            job_id = int(r["id"])
+            job_url = str(r["url"] or "")
+            extracted = extract_company_from_url(job_url)
+            if not extracted:
+                counts["unrecoverable_removed"] += 1
+                if not dry_run:
+                    conn.execute("DELETE FROM job_sources WHERE job_id = ?", (job_id,))
+                    conn.execute("DELETE FROM jobs WHERE id = ?", (job_id,))
+                continue
+
+            domain = _normalize_text(str(r["company_domain"] or "")) or _extract_host_domain(job_url)
+            key = (_normalize_text(extracted), _normalize_text(str(r["role"] or "")), domain)
+            if key in existing_keys:
+                counts["duplicates_removed"] += 1
+                if not dry_run:
+                    conn.execute("DELETE FROM job_sources WHERE job_id = ?", (job_id,))
+                    conn.execute("DELETE FROM jobs WHERE id = ?", (job_id,))
+                continue
+
+            existing_keys.add(key)
+            counts["updated"] += 1
+            if not dry_run:
+                conn.execute(
+                    "UPDATE jobs SET company = ?, updated_at = ? WHERE id = ?",
+                    (extracted, now, job_id),
+                )
+
+    logger.info("cleanup_blank_companies(dry_run=%s): %s", dry_run, counts)
+    return counts
 
 
 def purge_skipped_jobs(db_path: Path) -> int:

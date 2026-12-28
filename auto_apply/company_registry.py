@@ -4,6 +4,7 @@ import argparse
 import json
 import logging
 import re
+import sqlite3
 import unicodedata
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -79,6 +80,371 @@ def clean_registry_company_name(raw_name: str, domain: str = "") -> tuple[str, b
 def _origin_from_url(url: str) -> str:
     parsed = urllib.parse.urlparse(url)
     return f"{parsed.scheme}://{parsed.netloc}"
+
+
+_ATS_DOMAIN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("greenhouse", re.compile(r"(?:^|\.)(?:boards\.|job-boards\.)?greenhouse\.io$", re.IGNORECASE)),
+    ("lever", re.compile(r"(?:^|\.)(?:jobs\.)?lever\.co$", re.IGNORECASE)),
+    ("ashby", re.compile(r"(?:^|\.)(?:jobs\.)?ashbyhq\.com$", re.IGNORECASE)),
+    ("keka", re.compile(r"(?:^|\.)keka\.com$", re.IGNORECASE)),
+    ("workday", re.compile(r"(?:^|\.)(?:my)?workday(?:jobs)?\.com$", re.IGNORECASE)),
+    ("smartrecruiters", re.compile(r"(?:^|\.)smartrecruiters\.com$", re.IGNORECASE)),
+    ("zohorecruit", re.compile(r"(?:zohorecruit\.|jobs\.zoho\.)", re.IGNORECASE)),
+    ("freshteam", re.compile(r"(?:^|\.)freshteam\.com$", re.IGNORECASE)),
+)
+
+_HTTP_PROBE_ATS_SIGNATURES: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
+    (
+        "greenhouse",
+        (".gh-job-card", ".gh-job-header", "#grnhse_app", "[data-source='greenhouse']"),
+        ("boards.greenhouse.io", "job-boards.greenhouse.io", "greenhouse.io/embed"),
+    ),
+    (
+        "lever",
+        (".lever-job-card", ".lever-apply-btn", ".lever-jobs-container", ".posting-apply"),
+        ("jobs.lever.co", "api.lever.co/v0/postings"),
+    ),
+    (
+        "keka",
+        (".keka-job-card", ".keka-apply-btn", ".keka-career-portal"),
+        (".keka.com", "keka.com/careers"),
+    ),
+    (
+        "workday",
+        (".workday-job-card", ".workday-apply-btn", "[data-automation-id='jobTitle']"),
+        ("myworkdayjobs.com", "workday.com/"),
+    ),
+    (
+        "smartrecruiters",
+        (".sr-job-card", ".sr-apply-btn", ".opening-job"),
+        ("jobs.smartrecruiters.com", "api.smartrecruiters.com"),
+    ),
+    (
+        "zohorecruit",
+        (".zoho-job-card", ".zoho-apply-btn", ".zohorecruit-embed", "#zrecruit_jobs"),
+        ("zohorecruit.", "recruit.zoho."),
+    ),
+    (
+        "ashby",
+        (".ashby-job-posting-brief-list", "[data-ashby-job-board]"),
+        ("jobs.ashbyhq.com", "ashbyhq.com/posting-api"),
+    ),
+    (
+        "freshteam",
+        (".freshteam-job-card", ".job-role-list"),
+        ("freshteam.com",),
+    ),
+    (
+        "bamboohr",
+        (".BambooHR-ATS-board", ".BambooHR-ATS-Jobs-Item"),
+        ("bamboohr.com/careers", "bamboohr.com/jobs"),
+    ),
+    (
+        "darwinbox",
+        (".darwinbox-jobs", "#db-careers"),
+        ("darwinbox.in", "darwinbox.com"),
+    ),
+    (
+        "breezy",
+        (".breezy-positions",),
+        ("breezy.hr",),
+    ),
+    (
+        "jazzhr",
+        ("#resumator-job-list", ".resumator-job"),
+        ("applytojob.com", "jazzhr.com"),
+    ),
+)
+
+_CAREER_FALLBACK_PATHS: tuple[str, ...] = ("/careers", "/jobs", "/open-positions", "/hiring")
+
+
+def http_probe_ats_provider(
+    company_id: int,
+    career_url: str,
+    *,
+    timeout: float = 10.0,
+    retries: int = 3,
+    client: httpx.Client | None = None,
+) -> str:
+    """Probe a company's career_url (and common career path fallbacks) via HTTP to detect an ATS.
+
+    Tries `career_url` first with `timeout` (default 10s) and `retries` (default 3). If the initial
+    URL returns 404/4xx or is unreachable, falls back to common paths (`/careers`, `/jobs`,
+    `/open-positions`, `/hiring`) on the same origin and logs which pattern worked.
+    Returns the detected ATS provider name, `'custom'` on 2xx without a known ATS, or `''` on failure.
+    """
+    target = (career_url or "").strip()
+    if not target:
+        logger.debug("http_probe_ats_provider(company_id=%d): empty career_url", company_id)
+        return ""
+
+    candidate_urls: list[str] = [target]
+    origin = _origin_from_url(target)
+    if origin.startswith(("http://", "https://")):
+        for path in _CAREER_FALLBACK_PATHS:
+            alt = f"{origin}{path}"
+            if alt.rstrip("/") != target.rstrip("/") and alt not in candidate_urls:
+                candidate_urls.append(alt)
+
+    owns_client = client is None
+    http = client or httpx.Client(headers={"User-Agent": USER_AGENT}, timeout=timeout, follow_redirects=True)
+    resp: httpx.Response | None = None
+    matched_url = target
+    try:
+        for idx, cand_url in enumerate(candidate_urls):
+            try:
+                cand_resp = fetch_with_retry(http, cand_url, max_retries=max(0, int(retries)), base_delay=0.3, use_cache=False)
+            except Exception as exc:
+                logger.debug("http_probe_ats_provider(company_id=%d, url=%s) failed: %s", company_id, cand_url, exc)
+                continue
+            if 200 <= cand_resp.status_code < 300:
+                resp = cand_resp
+                matched_url = cand_url
+                if idx > 0:
+                    logger.info(
+                        "http_probe_ats_provider(company_id=%d): fallback path %s succeeded (HTTP %d)",
+                        company_id,
+                        cand_url,
+                        cand_resp.status_code,
+                    )
+                break
+            logger.debug(
+                "http_probe_ats_provider(company_id=%d, url=%s) HTTP %d",
+                company_id,
+                cand_url,
+                cand_resp.status_code,
+            )
+    finally:
+        if owns_client:
+            http.close()
+
+    if resp is None:
+        return ""
+
+    final_url = str(resp.url)
+    ats_from_final, _ = detect_ats_from_url(final_url)
+    if ats_from_final:
+        normalized = "zohorecruit" if ats_from_final == "zoho_recruit" else ats_from_final
+        logger.debug("http_probe_ats_provider(company_id=%d): redirect matched %s", company_id, normalized)
+        return normalized
+
+    html = (resp.text or "")[:200000]
+    html_lower = html.lower()
+
+    # Fast URL/iframe/script substring check in HTML before parsing DOM
+    for provider, _selectors, url_tokens in _HTTP_PROBE_ATS_SIGNATURES:
+        if any(tok in html_lower for tok in url_tokens):
+            logger.debug("http_probe_ats_provider(company_id=%d): HTML token matched %s", company_id, provider)
+            return provider
+
+    soup = BeautifulSoup(html, "html.parser")
+    for provider, selectors, _url_tokens in _HTTP_PROBE_ATS_SIGNATURES:
+        for sel in selectors:
+            if soup.select_one(sel) is not None:
+                logger.debug(
+                    "http_probe_ats_provider(company_id=%d): CSS selector %s matched %s",
+                    company_id,
+                    sel,
+                    provider,
+                )
+                return provider
+
+    for tag in soup.select("a[href], iframe[src], script[src]"):
+        raw_ref = (tag.get("href") or tag.get("src") or "").strip()
+        if not raw_ref or raw_ref.startswith(("mailto:", "javascript:", "#")):
+            continue
+        full_ref = urllib.parse.urljoin(final_url, raw_ref)
+        a_ats, _ = detect_ats_from_url(full_ref)
+        if a_ats:
+            normalized = "zohorecruit" if a_ats == "zoho_recruit" else a_ats
+            logger.debug("http_probe_ats_provider(company_id=%d): embedded tag matched %s", company_id, normalized)
+            return normalized
+
+    logger.debug("http_probe_ats_provider(company_id=%d, url=%s): 2xx with no known ATS -> custom", company_id, target)
+    return "custom"
+
+
+def _detect_ats_from_company_fields(domain: str, official_url: str, career_url: str) -> tuple[str, str]:
+    """Detect (ats_provider, ats_slug) from company domain or URLs without network calls."""
+    candidates = [u.strip() for u in (career_url, official_url) if u and u.strip()]
+    if domain:
+        clean_dom = domain.strip().lower().removeprefix("www.")
+        candidates.append(f"https://{clean_dom}")
+
+    for cand in candidates:
+        ats, slug = detect_ats_from_url(cand)
+        if ats:
+            return ats, slug
+        parsed = urllib.parse.urlparse(cand if "://" in cand else f"https://{cand}")
+        host = (parsed.netloc or "").lower().removeprefix("www.")
+        if not host:
+            continue
+        for provider, pattern in _ATS_DOMAIN_PATTERNS:
+            if pattern.search(host):
+                parts = [p for p in (parsed.path or "").split("/") if p]
+                inferred_slug = parts[0] if (parts and provider in {"greenhouse", "lever", "ashby", "smartrecruiters"}) else host.split(".")[0]
+                return provider, inferred_slug
+    return "", ""
+
+
+def auto_enrich_companies_without_ats(
+    db_path: Path,
+    batch_size: int = 500,
+    *,
+    http_probe: bool = False,
+    max_workers: int = 16,
+) -> dict[str, int]:
+    """Auto-detect ATS providers and infer career URLs for companies missing `ats_provider`.
+
+    Processes rows in bounded batches using keyset pagination to avoid long SQLite locks.
+    When `http_probe=True`, concurrently probes career URLs via HTTP to detect embedded ATS
+    providers or mark reachable non-ATS pages as `'custom'`.
+    Returns a summary dict with `scanned`, `enriched`, `ats_detected`, `career_urls_inferred`,
+    `custom`, `failed`, and `errors`.
+    """
+    summary = {
+        "scanned": 0,
+        "enriched": 0,
+        "ats_detected": 0,
+        "career_urls_inferred": 0,
+        "custom": 0,
+        "failed": 0,
+        "errors": 0,
+    }
+    limit = max(1, int(batch_size))
+    workers = max(1, int(max_workers))
+    last_id = 0
+    now_str = datetime.now(IST).strftime("%Y-%m-%dT%H:%M:%S%z")
+
+    while True:
+        try:
+            with get_conn(db_path) as conn:
+                rows = conn.execute(
+                    """
+                    SELECT id, company_domain, official_url, career_url, ats_provider, ats_slug
+                    FROM companies
+                    WHERE (ats_provider = '' OR ats_provider IS NULL)
+                      AND id > ?
+                    ORDER BY id ASC
+                    LIMIT ?
+                    """,
+                    (last_id, limit),
+                ).fetchall()
+        except sqlite3.Error as exc:
+            summary["errors"] += 1
+            logger.error("Failed querying companies for auto-enrichment (last_id=%d): %s", last_id, exc)
+            break
+
+        if not rows:
+            break
+
+        staged: list[dict[str, Any]] = []
+        probe_targets: list[tuple[int, str]] = []
+        for r in rows:
+            summary["scanned"] += 1
+            row_id = int(r["id"])
+            last_id = row_id
+            domain = str(r["company_domain"] or "").strip().lower().removeprefix("www.")
+            official_url = str(r["official_url"] or "").strip()
+            career_url = str(r["career_url"] or "").strip()
+            existing_slug = str(r["ats_slug"] or "").strip()
+
+            detected_ats, detected_slug = _detect_ats_from_company_fields(domain, official_url, career_url)
+            new_career_url = career_url
+            career_inferred = False
+            if not new_career_url and domain:
+                new_career_url = f"https://{domain}/careers"
+                career_inferred = True
+
+            if detected_ats:
+                summary["ats_detected"] += 1
+            if career_inferred:
+                summary["career_urls_inferred"] += 1
+
+            if http_probe and not detected_ats and new_career_url:
+                probe_targets.append((row_id, new_career_url))
+
+            staged.append(
+                {
+                    "row_id": row_id,
+                    "detected_ats": detected_ats,
+                    "new_slug": existing_slug or detected_slug,
+                    "new_career_url": new_career_url,
+                    "career_inferred": career_inferred,
+                }
+            )
+
+        probed_results: dict[int, str] = {}
+        if http_probe and probe_targets:
+            limits = httpx.Limits(max_connections=workers, max_keepalive_connections=workers)
+            with httpx.Client(
+                headers={"User-Agent": USER_AGENT},
+                timeout=5.0,
+                follow_redirects=True,
+                limits=limits,
+            ) as client:
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    fut_to_id = {
+                        pool.submit(http_probe_ats_provider, rid, curl, timeout=5.0, client=client): rid
+                        for rid, curl in probe_targets
+                    }
+                    for fut in as_completed(fut_to_id):
+                        rid = fut_to_id[fut]
+                        try:
+                            probed = fut.result() or ""
+                        except Exception as exc:
+                            logger.debug("HTTP probe future failed for company_id=%d: %s", rid, exc)
+                            probed = ""
+                        probed_results[rid] = probed
+                        if probed == "custom":
+                            summary["custom"] += 1
+                        elif probed:
+                            summary["ats_detected"] += 1
+                        else:
+                            summary["failed"] += 1
+
+        updates: list[tuple[str, str, str, str, int]] = []
+        for item in staged:
+            rid = item["row_id"]
+            ats = item["detected_ats"] or probed_results.get(rid, "")
+            if not ats and not item["career_inferred"]:
+                continue
+            updates.append((ats, item["new_slug"], item["new_career_url"], now_str, rid))
+
+        if updates:
+            try:
+                with get_conn(db_path) as conn:
+                    conn.executemany(
+                        """
+                        UPDATE companies
+                        SET ats_provider = CASE WHEN ? != '' THEN ? ELSE ats_provider END,
+                            ats_slug = CASE WHEN ats_slug = '' AND ? != '' THEN ? ELSE ats_slug END,
+                            career_url = CASE WHEN career_url = '' AND ? != '' THEN ? ELSE career_url END,
+                            last_checked_at = ?
+                        WHERE id = ?
+                        """,
+                        [(ats, ats, slug, slug, curl, curl, ts, rid) for ats, slug, curl, ts, rid in updates],
+                    )
+                summary["enriched"] += len(updates)
+            except sqlite3.Error as exc:
+                summary["errors"] += 1
+                logger.error("Failed updating enriched companies batch (count=%d): %s", len(updates), exc)
+
+        if len(rows) < limit:
+            break
+
+    logger.info(
+        "auto_enrich_companies_without_ats: scanned=%d enriched=%d ats_detected=%d custom=%d failed=%d career_urls_inferred=%d errors=%d",
+        summary["scanned"],
+        summary["enriched"],
+        summary["ats_detected"],
+        summary["custom"],
+        summary["failed"],
+        summary["career_urls_inferred"],
+        summary["errors"],
+    )
+    return summary
 
 
 def seed_registry_from_existing_jobs(db_path: Path) -> dict[str, int]:
