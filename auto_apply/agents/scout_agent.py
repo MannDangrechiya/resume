@@ -20,13 +20,23 @@ from discovery_providers import EXPANSION_PROVIDERS, ProviderStats, build_expans
 
 PHASE2B_SIMPLYHIRED_QUERIES: tuple[tuple[str, str], ...] = (
     ("Flutter Developer", "Ahmedabad"),
+    ("Flutter", "Ahmedabad"),
     ("Flutter Developer", "Gandhinagar"),
     ("Flutter Developer", "GIFT City"),
     ("Junior Flutter Developer", "Ahmedabad"),
     ("Flutter Intern", "Ahmedabad"),
     ("Flutter Fresher", "Ahmedabad"),
+    ("Mobile App Developer", "Ahmedabad"),
+    ("Mobile Developer", "Ahmedabad"),
+    ("Dart Developer", "Ahmedabad"),
+    ("Cross-platform Developer", "Ahmedabad"),
     ("Junior Flutter Developer", "Gandhinagar"),
+    ("Mobile App Developer", "Gandhinagar"),
+    ("Flutter", "Gujarat"),
     ("Flutter Developer", "Remote"),
+    ("Junior Flutter Developer", "Remote"),
+    ("Flutter Intern", "Remote"),
+    ("Flutter", "India"),
 )
 
 PHASE2B_NAUKRI_QUERIES: tuple[tuple[str, str], ...] = (
@@ -85,8 +95,8 @@ class ScoutAgent:
         self,
         max_new: int = 80,
         *,
-        simplyhired_max_pages: int = 1,
-        simplyhired_max_queries: int | None = 8,
+        simplyhired_max_pages: int = 3,
+        simplyhired_max_queries: int | None = 18,
         simplyhired_delay_seconds: float = 0.3,
         include_local_companies: bool | None = None,
     ) -> int:

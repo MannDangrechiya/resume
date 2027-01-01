@@ -663,6 +663,7 @@ def init_db(db_path: Path) -> None:
             if idx_name not in existing_indexes:
                 conn.execute(ddl)
     backfill_priority_tiers(db_path)
+    reconcile_approval_requests(db_path)
 
 
 def _is_confirmed_bounce_evidence(job_error: str, inv_reason: str) -> bool:
@@ -1364,7 +1365,9 @@ def upsert_company(
     confidence: int | None = None,
     last_error_category: str = "",
 ) -> int | None:
-    dom = (company_domain or "").strip().lower().removeprefix("www.")
+    import unicodedata
+    dom = unicodedata.normalize("NFKC", company_domain or "").strip().lower().removeprefix("www.")
+    dom = re.sub(r"[\u2010\u2011\u2012\u2013\u2014\u2212]", "-", dom)
     if not dom:
         return None
     now = _ist_now()
@@ -2493,7 +2496,9 @@ def upsert_staged_source(
     st = state.strip().upper()
     if st not in STAGED_SOURCE_STATES:
         raise ValueError(f"Invalid staged_source state: {state}")
-    dom = (company_domain or "").strip().lower().removeprefix("www.")
+    import unicodedata
+    dom = unicodedata.normalize("NFKC", company_domain or "").strip().lower().removeprefix("www.")
+    dom = re.sub(r"[\u2010\u2011\u2012\u2013\u2014\u2212]", "-", dom)
     kind = source_kind.strip().upper()
     url = candidate_url.strip()
     now = _ist_now()
@@ -2819,4 +2824,159 @@ def audit_historical_provenance(db_path: Path) -> dict[str, Any]:
                         "status": st,
                         "reason": "APPLIED_EMAIL without email_send_allowed=1 (historical unverified send)",
                     })
+
+
+def reconcile_approval_requests(db_path: Path) -> dict[str, int]:
+    """Idempotently reconcile orphan or terminal-job open approval_requests."""
+    if not db_path.exists():
+        return {"cancelled_orphans": 0, "marked_executed": 0, "cancelled_terminal": 0}
+    now = _ist_now()
+    with get_conn(db_path) as conn:
+        c1 = conn.execute(
+            """
+            UPDATE approval_requests
+            SET status = 'CANCELLED',
+                decided_at = CASE WHEN COALESCE(decided_at, '') = '' THEN ? ELSE decided_at END,
+                note = CASE WHEN COALESCE(note, '') = '' THEN 'Auto-cancelled: associated job missing' ELSE note END
+            WHERE status IN ('PENDING', 'APPROVED')
+              AND job_id NOT IN (SELECT id FROM jobs)
+            """,
+            (now,),
+        ).rowcount
+        c2 = conn.execute(
+            """
+            UPDATE approval_requests
+            SET status = 'EXECUTED',
+                decided_at = CASE WHEN COALESCE(decided_at, '') = '' THEN ? ELSE decided_at END
+            WHERE status IN ('PENDING', 'APPROVED')
+              AND job_id IN (
+                  SELECT id FROM jobs
+                  WHERE status IN ('APPLIED_EMAIL', 'APPLIED_FORM', 'APPLIED_LEGACY', 'SUBMITTED', 'REPLIED', 'INTERVIEW')
+              )
+            """,
+            (now,),
+        ).rowcount
+        c3 = conn.execute(
+            """
+            UPDATE approval_requests
+            SET status = 'CANCELLED',
+                decided_at = CASE WHEN COALESCE(decided_at, '') = '' THEN ? ELSE decided_at END,
+                note = CASE WHEN COALESCE(note, '') = '' THEN 'Auto-cancelled: job in terminal non-applied state' ELSE note END
+            WHERE status IN ('PENDING', 'APPROVED')
+              AND job_id IN (
+                  SELECT id FROM jobs
+                  WHERE status IN ('REJECTED', 'QA_REJECTED', 'SKIPPED', 'BOUNCED', 'CANCELLED')
+              )
+            """,
+            (now,),
+        ).rowcount
+        conn.execute(
+            """
+            UPDATE jobs
+            SET email_send_allowed = 0
+            WHERE status = 'BOUNCED' AND COALESCE(email_send_allowed, 0) != 0
+            """
+        )
+    return {"cancelled_orphans": int(c1 or 0), "marked_executed": int(c2 or 0), "cancelled_terminal": int(c3 or 0)}
+
+
+_HOSTED_ATS_DOMAINS = frozenset(
+    {
+        "boards.greenhouse.io",
+        "job-boards.greenhouse.io",
+        "jobs.lever.co",
+        "jobs.ashbyhq.com",
+        "jobs.smartrecruiters.com",
+        "careers.smartrecruiters.com",
+        "validate.perfdrive.com",
+    }
+)
+
+
+def deduplicate_companies(db_path: Path, excluded_keywords: tuple[str, ...] = ()) -> dict[str, int]:
+    """Idempotently remove excluded companies, normalize Unicode dashes, and merge duplicate normalized_name groups."""
+    if not db_path.exists():
+        return {"removed_excluded": 0, "merged_duplicates": 0, "normalized_domains": 0}
+    import unicodedata
+
+    removed_excluded = 0
+    merged_duplicates = 0
+    normalized_domains = 0
+    ex_lower = tuple(k.strip().lower() for k in excluded_keywords if k and k.strip())
+
+    with get_conn(db_path) as conn:
+        rows = [dict(r) for r in conn.execute("SELECT * FROM companies ORDER BY id ASC").fetchall()]
+        # 1. Remove excluded companies
+        for r in rows:
+            blob = f"{r.get('name') or ''} {r.get('normalized_name') or ''} {r.get('company_domain') or ''}".lower()
+            if ex_lower and any(k in blob for k in ex_lower):
+                conn.execute("DELETE FROM staged_sources WHERE company_id = ? OR LOWER(company_domain) = ?", (r["id"], str(r["company_domain"]).lower()))
+                conn.execute("DELETE FROM companies WHERE id = ?", (r["id"],))
+                removed_excluded += 1
+
+        # 2. Normalize Unicode dashes in company_domain
+        rows = [dict(r) for r in conn.execute("SELECT * FROM companies ORDER BY id ASC").fetchall()]
+        for r in rows:
+            raw_dom = str(r["company_domain"] or "")
+            clean_dom = unicodedata.normalize("NFKC", raw_dom).strip().lower().removeprefix("www.")
+            clean_dom = re.sub(r"[\u2010\u2011\u2012\u2013\u2014\u2212]", "-", clean_dom)
+            if clean_dom and clean_dom != raw_dom:
+                conflict = conn.execute("SELECT id FROM companies WHERE LOWER(company_domain) = ? AND id != ?", (clean_dom, r["id"])).fetchone()
+                if not conflict:
+                    conn.execute("UPDATE companies SET company_domain = ? WHERE id = ?", (clean_dom, r["id"]))
+                    normalized_domains += 1
+
+        # 3. Merge duplicate normalized_name groups
+        rows = [dict(r) for r in conn.execute("SELECT * FROM companies WHERE TRIM(COALESCE(normalized_name, '')) != '' ORDER BY id ASC").fetchall()]
+        by_name: dict[str, list[dict[str, Any]]] = {}
+        for r in rows:
+            by_name.setdefault(str(r["normalized_name"]).strip().lower(), []).append(r)
+
+        def _score_row(row: dict[str, Any]) -> tuple[int, int, int, int, int]:
+            dom = str(row.get("company_domain") or "").lower()
+            is_real_dom = 0 if (dom in _HOSTED_ATS_DOMAINS or "keka.com" in dom or "perfdrive.com" in dom or any(ord(ch) > 127 for ch in dom)) else 1
+            is_verified = 1 if (row.get("verified") or row.get("verification_status") == "VERIFIED") else 0
+            has_ats = 1 if (row.get("ats_provider") and row.get("ats_slug")) else 0
+            has_career = 1 if row.get("career_url") else 0
+            return (is_real_dom, is_verified, has_ats, has_career, -int(row["id"]))
+
+        for _nname, group in by_name.items():
+            if len(group) < 2:
+                continue
+            group_sorted = sorted(group, key=_score_row, reverse=True)
+            keeper = dict(group_sorted[0])
+            for dup in group_sorted[1:]:
+                for col in ("official_url", "career_url", "ats_provider", "ats_slug", "location", "city"):
+                    if not keeper.get(col) and dup.get(col):
+                        keeper[col] = dup[col]
+                if not keeper.get("verified") and dup.get("verified"):
+                    keeper["verified"] = 1
+                    keeper["verification_status"] = "VERIFIED"
+                conn.execute("DELETE FROM staged_sources WHERE company_id = ?", (dup["id"],))
+                conn.execute("DELETE FROM companies WHERE id = ?", (dup["id"],))
+                merged_duplicates += 1
+            conn.execute(
+                """
+                UPDATE companies
+                SET official_url = ?, career_url = ?, ats_provider = ?, ats_slug = ?,
+                    location = ?, city = ?, verified = ?, verification_status = ?
+                WHERE id = ?
+                """,
+                (
+                    keeper.get("official_url") or "",
+                    keeper.get("career_url") or "",
+                    keeper.get("ats_provider") or "",
+                    keeper.get("ats_slug") or "",
+                    keeper.get("location") or "",
+                    keeper.get("city") or "",
+                    int(keeper.get("verified") or 0),
+                    keeper.get("verification_status") or "UNVERIFIED",
+                    keeper["id"],
+                ),
+            )
+    return {
+        "removed_excluded": removed_excluded,
+        "merged_duplicates": merged_duplicates,
+        "normalized_domains": normalized_domains,
+    }
     return {"counts": counts, "conflicts": conflicts}

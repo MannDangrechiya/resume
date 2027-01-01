@@ -737,13 +737,29 @@ def _load_db_data(db_path: Path, proofs_dir: Path, resume_root: Path | None = No
                     dom = str(cd.get("company_domain") or "").lower()
                     cd["active_jobs_count"] = active_by_dom.get(dom, 0)
                     companies_out.append(cd)
+                today_prefix = datetime.now(IST).strftime("%Y-%m-%d")
+                ats_counts: dict[str, int] = {}
+                for c in companies_out:
+                    ap = str(c.get("ats_provider") or "").strip().lower() or "none"
+                    ats_counts[ap] = ats_counts.get(ap, 0) + 1
+                disc_errors_today = 0
+                if "discovery_runs" in tables:
+                    row_err = conn.execute(
+                        "SELECT COALESCE(SUM(errors_count), 0) FROM discovery_runs WHERE recorded_at LIKE ?",
+                        (f"{today_prefix}%",),
+                    ).fetchone()
+                    disc_errors_today = int(row_err[0] or 0) if row_err else 0
                 coverage_stats = {
                     "total_companies": len(companies_out),
+                    "new_companies_today": sum(1 for c in companies_out if str(c.get("first_discovered_at") or "").startswith(today_prefix)),
                     "verified_companies": sum(1 for c in companies_out if c.get("verified")),
                     "review_companies": sum(1 for c in companies_out if c.get("verification_status") in ("NEEDS_REVIEW", "UNVERIFIED")),
                     "scanned_companies": sum(1 for c in companies_out if c.get("last_success_at")),
                     "failed_companies": sum(1 for c in companies_out if c.get("last_error")),
                     "last_successful_scan": max((str(c.get("last_success_at") or "") for c in companies_out), default=""),
+                    "ats_breakdown": ats_counts,
+                    "discovery_errors": disc_errors_today,
+                    "today_ist": today_prefix,
                 }
 
             if "jobs" in tables:
@@ -2042,24 +2058,40 @@ def _render_html(payload: dict[str, Any]) -> str:
       function renderKPIs() {{
         const covStats = DATA.coverage_stats || {{}};
         const appReqs = DATA.approval_requests || [];
-        const pendingApp = countBy(appReqs, a => a.status === "PENDING");
+        const activeJobIds = new Set(JOBS.map(j => j.id));
+        const pendingApp = countBy(appReqs, a => a.status === "PENDING" && activeJobIds.has(a.job_id));
         const isFlutterJob = (j) => /flutter|dart/i.test(j.role || "") || ["HIGH_MATCH","GOOD_MATCH","POSSIBLE_MATCH","NEEDS_MANUAL_REVIEW"].includes(j.match_category || "");
         const isFresherJob = (j) => ["FRESHER","JUNIOR","INTERNSHIP","ENTRY_LEVEL","0_1_YEARS","0_2_YEARS"].includes(j.experience_req || "");
+        const todayIst = covStats.today_ist || "";
+        const newJobsToday = todayIst ? countBy(JOBS, j => (j.date_key || "") === todayIst || (j.created_at || "").startsWith(todayIst)) : 0;
+        const ahmedabadJobs = countBy(JOBS, j => /ahmedabad/i.test(j.city || "") || /ahmedabad/i.test(j.job_location || ""));
+        const gandhinagarJobs = countBy(JOBS, j => /gandhinagar|gift city/i.test(j.city || "") || /gandhinagar|gift city/i.test(j.job_location || ""));
+        const qualifiedJobs = countBy(JOBS, j => ["HIGH_MATCH","GOOD_MATCH"].includes(j.match_category || "") && !["REJECTED","QA_REJECTED","SKIPPED","BOUNCED"].includes(j.status || ""));
+        const atsMap = covStats.ats_breakdown || {{}};
+        const atsSummary = Object.entries(atsMap)
+          .filter(([k, _v]) => k !== "none")
+          .sort((a, b) => b[1] - a[1])
+          .slice(0, 4)
+          .map(([k, v]) => `${{k}}:${{v}}`)
+          .join(", ") || "—";
+        const discErrors = covStats.discovery_errors ?? 0;
         const kpis = [
           {{ label: "Total Companies", value: covStats.total_companies ?? (DATA.companies || []).length, cls: "kpi-accent" }},
-          {{ label: "Verified Companies", value: covStats.verified_companies ?? 0, cls: "kpi-green" }},
-          {{ label: "Total Tracked Jobs", value: JOBS.length, cls: "kpi-accent" }},
-          {{ label: "Verified Active", value: countBy(JOBS, j => j.verification_status === "VERIFIED_ACTIVE"), cls: "kpi-green" }},
-          {{ label: "Genuine Flutter", value: countBy(JOBS, isFlutterJob), cls: "kpi-green" }},
-          {{ label: "Fresher & Intern", value: countBy(JOBS, isFresherJob), cls: "kpi-green" }},
-          {{ label: "High Match", value: countBy(JOBS, j => j.match_category === "HIGH_MATCH"), cls: "kpi-green" }},
-          {{ label: "India Remote", value: countBy(JOBS, j => j.india_remote_eligible === "YES"), cls: "kpi-accent" }},
+          {{ label: "New Companies Today", value: covStats.new_companies_today ?? 0, cls: "kpi-accent" }},
+          {{ label: "Verified Career Sources", value: covStats.verified_companies ?? 0, cls: "kpi-green" }},
+          {{ label: "ATS Breakdown", value: atsSummary, cls: "small" }},
+          {{ label: "New Jobs Today", value: newJobsToday, cls: "kpi-accent" }},
+          {{ label: "Active Flutter Jobs", value: countBy(JOBS, j => isFlutterJob(j) && !["REJECTED","QA_REJECTED","SKIPPED","BOUNCED"].includes(j.status || "")), cls: "kpi-green" }},
+          {{ label: "Fresher-Compatible", value: countBy(JOBS, isFresherJob), cls: "kpi-green" }},
+          {{ label: "Ahmedabad Jobs", value: ahmedabadJobs, cls: "kpi-accent" }},
+          {{ label: "Gandhinagar Jobs", value: gandhinagarJobs, cls: "kpi-accent" }},
+          {{ label: "Remote India Jobs", value: countBy(JOBS, j => j.india_remote_eligible === "YES"), cls: "kpi-accent" }},
+          {{ label: "Qualified Opportunities", value: qualifiedJobs, cls: "kpi-green" }},
           {{ label: "Pending Approvals", value: pendingApp, cls: pendingApp ? "kpi-amber" : "" }},
-          {{ label: "Submitted / Applied", value: countBy(JOBS, j => ["APPLIED_EMAIL","APPLIED_FORM","APPLIED_LEGACY","SUBMITTED"].includes(j.status) && !j.is_bounced), cls: "kpi-green" }},
-          {{ label: "Interviews", value: countBy(JOBS, j => j.status === "INTERVIEW"), cls: "kpi-green" }},
-          {{ label: "Rejected", value: countBy(JOBS, j => ["REJECTED","QA_REJECTED"].includes(j.status)), cls: "kpi-red" }},
-          {{ label: "Bounced / Invalid", value: countBy(JOBS, j => j.is_bounced || j.status === "BOUNCED"), cls: "kpi-red" }},
-          {{ label: "Manual Review", value: countBy(JOBS, j => j.status === "MANUAL_REVIEW"), cls: "kpi-amber" }},
+          {{ label: "Applications Confirmed", value: countBy(JOBS, j => ["APPLIED_EMAIL","APPLIED_FORM","APPLIED_LEGACY","SUBMITTED"].includes(j.status) && !j.is_bounced), cls: "kpi-green" }},
+          {{ label: "Recruiter Responses", value: countBy(JOBS, j => j.status === "REPLIED"), cls: "kpi-green" }},
+          {{ label: "Interview Opportunities", value: countBy(JOBS, j => j.status === "INTERVIEW"), cls: "kpi-green" }},
+          {{ label: "Discovery Errors", value: discErrors, cls: discErrors ? "kpi-red" : "kpi-green" }},
           {{ label: "Last Updated IST", value: DATA.generated_at_ist || "—", cls: "small" }},
         ];
         document.getElementById("kpi-grid").innerHTML = kpis

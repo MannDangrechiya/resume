@@ -218,7 +218,22 @@ def _select_next_career_sites(
             SELECT * FROM companies
             WHERE LOWER(COALESCE(ats_provider, '')) NOT IN ('greenhouse', 'lever', 'ashby', 'smartrecruiters', 'keka', 'workday', 'oracle')
               AND TRIM(COALESCE(career_url, '')) != ''
-            ORDER BY COALESCE(last_checked_at, '') ASC, COALESCE(retry_count, 0) ASC, id ASC
+            ORDER BY
+                CASE WHEN COALESCE(last_success_at, '') != '' THEN 0 ELSE 1 END ASC,
+                CASE
+                    WHEN LOWER(COALESCE(city, '') || ' ' || COALESCE(location, '') || ' ' || COALESCE(name, ''))
+                         LIKE '%ahmedabad%'
+                      OR LOWER(COALESCE(city, '') || ' ' || COALESCE(location, '') || ' ' || COALESCE(name, ''))
+                         LIKE '%gandhinagar%'
+                      OR LOWER(COALESCE(city, '') || ' ' || COALESCE(location, '') || ' ' || COALESCE(name, ''))
+                         LIKE '%gift%'
+                      OR LOWER(COALESCE(city, '') || ' ' || COALESCE(location, '') || ' ' || COALESCE(name, ''))
+                         LIKE '%gujarat%'
+                    THEN 0 ELSE 1
+                END ASC,
+                COALESCE(retry_count, 0) ASC,
+                COALESCE(last_checked_at, '') ASC,
+                id ASC
             """
         ).fetchall()
 
@@ -527,6 +542,15 @@ def run_max_discovery(
                     cycle_providers.append((SmartRecruitersProvider(ats_boards["smartrecruiters"]), {}))
                 if ats_boards["keka"]:
                     cycle_providers.append((KekaProvider(ats_boards["keka"]), {}))
+                if cycles_completed == 0 and rem_reqs - ats_count >= 2:
+                    try:
+                        from remoteok_provider import RemoteOKProvider
+                        from remotive_provider import RemotiveProvider
+
+                        cycle_providers.append((RemotiveProvider(), {}))
+                        cycle_providers.append((RemoteOKProvider(), {}))
+                    except Exception as exc:
+                        logger.debug("Remote expansion providers unavailable in max_discovery: %s", exc)
 
                 rem_career_budget = max(0, min(career_sites_per_cycle, max_total_career_sites - career_sites_scanned_total, rem_reqs - ats_count))
                 c_sites, c_meta, sk_dirs, b_off = _select_next_career_sites(

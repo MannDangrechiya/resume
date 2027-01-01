@@ -61,11 +61,13 @@ def main() -> None:
             if args.mode == "verify-only":
                 from company_registry import enrich_registry_batch
                 from db import get_discovery_coverage_stats, init_db
+                from source_recovery import run_staged_source_recovery
 
                 init_db(settings.db_path)
                 batch_res = enrich_registry_batch(settings.db_path, limit=args.limit or 25, workers=6)
+                rec_res = run_staged_source_recovery(settings.db_path, max_companies=min(args.limit or 10, 10))
                 cov = get_discovery_coverage_stats(settings.db_path)
-                logger.info("Verify-only finished: %s | Coverage: %s", batch_res, cov)
+                logger.info("Verify-only finished: %s | Recovery: %s | Coverage: %s", batch_res, rec_res, cov)
                 return
             if args.mode == "sync-gmail":
                 import sync_gmail_applications

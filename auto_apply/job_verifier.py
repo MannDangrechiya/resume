@@ -141,7 +141,8 @@ def normalize_url(url: str) -> str:
 
 
 def extract_domain(url: str) -> str:
-    raw = (url or "").strip().lower()
+    raw = unicodedata.normalize("NFKC", url or "").strip().lower()
+    raw = re.sub(r"[\u2010\u2011\u2012\u2013\u2014\u2212]", "-", raw)
     if not raw:
         return ""
     if "://" not in raw:
