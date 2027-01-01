@@ -58,84 +58,16 @@ class FormResult:
     fallback_email: str = ""
 
 
-HR_CANDIDATE_PREFIXES = ("careers", "hr", "jobs", "recruiting")
-JOB_BOARD_HOST_TOKENS = (
-    "simplyhired.",
-    "indeed.",
-    "naukri.",
-    "linkedin.",
-    "wellfound.",
-    "angel.co",
-    "glassdoor.",
-    "internshala.",
-    "instahyre.",
-    "cutshort.",
-    "foundit.",
-    "monsterindia.",
-    "shine.",
-    "unstop.",
-    "hirist.",
-)
-
-
-def _extract_domain_from_url(url: str) -> str:
-    """Extract normalized hostname/domain from a URL using urllib.parse."""
-    if not url:
-        return ""
-    parsed = urllib.parse.urlparse(url if "://" in url else f"https://{url}")
-    host = (parsed.hostname or "").strip().lower().removeprefix("www.").rstrip(".")
-    if not host or "." not in host:
-        return ""
-    return host
-
-
-def _construct_verified_hr_email(
-    source_url: str,
-    db_path: Path | None = None,
-    company_domain: str = "",
-) -> str:
-    """Construct and verify candidate HR emails (careers@, hr@, jobs@, recruiting@) for a domain."""
-    domain = (company_domain or "").strip().lower().removeprefix("www.").rstrip(".")
-    if not domain:
-        ats_name, _slug = detect_ats_from_url(source_url)
-        if ats_name:
-            return ""
-        domain = _extract_domain_from_url(source_url)
-    if not domain or "." not in domain:
-        return ""
-    if any(tok in domain for tok in JOB_BOARD_HOST_TOKENS):
-        return ""
-
-    for prefix in HR_CANDIDATE_PREFIXES:
-        candidate = f"{prefix}@{domain}"
-        res = verify_email(
-            candidate,
-            source_url=source_url,
-            evidence="err_no_form_domain_candidate",
-            db_path=db_path,
-            check_mx=True,
-        )
-        if res.classification == CLASS_VERIFIED_RECRUITING and res.send_allowed:
-            logger.info("ERR_NO_FORM fallback verified candidate email %s for %s", res.email, source_url)
-            return res.email
-    return ""
-
-
 def _extract_verified_hr_email(
     html: str,
     source_url: str = "",
     db_path: Path | None = None,
-    *,
-    include_domain_candidates: bool = False,
-    company_domain: str = "",
 ) -> str:
     if html:
         verified = pick_verified_recruitment_email(html, source_url=source_url, db_path=db_path, check_mx=True)
         if verified:
             logger.info("Found verified HR email %s on page %s", verified.email, source_url)
             return verified.email
-    if include_domain_candidates and source_url:
-        return _construct_verified_hr_email(source_url, db_path=db_path, company_domain=company_domain)
     return ""
 
 
@@ -436,7 +368,7 @@ def apply_via_form(
                         error=f"ERR_AUTH_WALL: login required -> fallback to {fb_email}",
                     )
                 return FormResult(
-                    status="SKIPPED",
+                    status="MANUAL_REVIEW",
                     proof_path=str(proof_file),
                     error_code="ERR_AUTH_WALL",
                     error="ERR_AUTH_WALL: login/auth wall detected without HR email",
@@ -511,7 +443,6 @@ def apply_via_form(
                     page_html,
                     source_url=target_url,
                     db_path=settings.db_path,
-                    include_domain_candidates=True,
                 )
                 if fb_email:
                     logger.info("ERR_NO_FORM fallback succeeded for %s -> routing to EMAIL (%s)", target_url, fb_email)
@@ -522,12 +453,12 @@ def apply_via_form(
                         fallback_email=fb_email,
                         error=f"ERR_NO_FORM: {reason} -> fallback to {fb_email}",
                     )
-                logger.warning("ERR_NO_FORM fallback failed for %s: no verified HR email found", target_url)
+                logger.warning("ERR_NO_FORM fallback failed for %s: no published application email found", target_url)
                 return FormResult(
-                    status="SKIPPED",
+                    status="MANUAL_REVIEW",
                     proof_path=str(proof_file),
                     error_code="ERR_NO_FORM",
-                    error=f"ERR_NO_FORM: {reason}",
+                    error=f"ERR_NO_FORM: {reason} (no published application email found)",
                 )
 
             if dry_run or not settings.auto_submit_forms:
@@ -546,14 +477,14 @@ def apply_via_form(
                 return FormResult(status="APPLIED_FORM", proof_path=str(proof_file))
 
             return FormResult(
-                status="SKIPPED",
+                status="MANUAL_REVIEW",
                 proof_path=str(proof_file),
-                error_code="ERR_NO_FORM",
-                error="ERR_NO_FORM: Submit clicked but no confirmation text or URL change detected",
+                error_code="ERR_UNCERTAIN_SUBMISSION",
+                error="ERR_UNCERTAIN_SUBMISSION: Submit clicked but no confirmation text or URL change detected",
             )
         except PlaywrightTimeoutError as exc:
             logger.warning("ERR_TIMEOUT on %s: %s", url, exc)
-            return FormResult(status="SKIPPED", error_code="ERR_TIMEOUT", error=f"ERR_TIMEOUT: {exc}")
+            return FormResult(status="MANUAL_REVIEW", error_code="ERR_TIMEOUT", error=f"ERR_TIMEOUT: {exc}")
         except Exception as exc:
             msg = str(exc)
             if "ERR_HTTP2" in msg:
@@ -573,9 +504,9 @@ def apply_via_form(
                         )
                 except Exception as http_exc:
                     logger.debug("ERR_HTTP2 fallback probe failed on %s: %s", url, http_exc)
-                return FormResult(status="SKIPPED", error_code="ERR_HTTP2", error=f"ERR_HTTP2: {msg}")
+                return FormResult(status="MANUAL_REVIEW", error_code="ERR_HTTP2", error=f"ERR_HTTP2: {msg}")
             logger.error("Form apply error on %s: %s", url, exc)
-            return FormResult(status="ERROR", error=msg)
+            return FormResult(status="MANUAL_REVIEW", error_code="ERR_FORM_EXCEPTION", error=msg)
         finally:
             browser.close()
 
@@ -718,14 +649,6 @@ def apply_job(
     )
 
     fallback_email = res.fallback_email
-    if res.error_code == "ERR_NO_FORM" and not fallback_email and not is_non_application_url(url):
-        logger.info("apply_job(%s): ERR_NO_FORM without page email; checking domain candidates for %s", job_id, url)
-        fallback_email = _construct_verified_hr_email(
-            url,
-            db_path=settings.db_path,
-            company_domain=company_domain,
-        )
-
     if (res.status == "FALLBACK_EMAIL" or res.error_code == "ERR_NO_FORM") and fallback_email:
         logger.info("apply_job(%s): routing to EMAIL channel via %s", job_id, fallback_email)
         email_res = apply_via_email(

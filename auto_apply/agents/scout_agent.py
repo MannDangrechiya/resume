@@ -61,6 +61,9 @@ class JobCandidate:
     ats_job_id: str = ""
     discovery_score: int | None = None
     tailor_score: int | None = None
+    email_evidence: str = ""
+    email_source_url: str = ""
+    email_confidence: str = ""
 
 
 class ScoutAgent:
@@ -229,6 +232,9 @@ class ScoutAgent:
                 ats_job_id=str(r.get("ats_job_id") or ""),
                 discovery_score=r.get("discovery_score"),
                 tailor_score=r.get("tailor_score"),
+                email_evidence=str(r.get("email_evidence") or ""),
+                email_source_url=str(r.get("email_source_url") or ""),
+                email_confidence=str(r.get("email_confidence") or ""),
             )
             for r in rows
         ]

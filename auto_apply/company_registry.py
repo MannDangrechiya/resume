@@ -810,10 +810,25 @@ def enrich_registry_batch(
 
     results: list[tuple[dict[str, Any], dict[str, Any]]] = []
     if workers > 1 and client is None and len(companies) > 1 and delay_seconds == 0:
-        with ThreadPoolExecutor(max_workers=min(workers, len(companies))) as pool:
-            futs = [pool.submit(_run_one, c) for c in companies]
-            for fut in as_completed(futs):
-                results.append(fut.result())
+        wave_size = min(workers, len(companies))
+        idx = 0
+        with ThreadPoolExecutor(max_workers=wave_size) as pool:
+            while idx < len(companies):
+                if stop_on_block_threshold > 0 and stats["blocked_count"] >= stop_on_block_threshold:
+                    stats["stopped_early"] = True
+                    stats["stopped_reason"] = f"Stopped early after {stats['blocked_count']} 403/429 responses"
+                    break
+                wave = companies[idx : idx + wave_size]
+                idx += len(wave)
+                futs = [pool.submit(_run_one, c) for c in wave]
+                for fut in futs:
+                    c_row, res = fut.result()
+                    results.append((c_row, res))
+                    if int(res.get("status_code") or 0) in (403, 429):
+                        stats["blocked_count"] += 1
+            if not stats["stopped_early"] and stop_on_block_threshold > 0 and stats["blocked_count"] >= stop_on_block_threshold:
+                stats["stopped_early"] = True
+                stats["stopped_reason"] = f"Stopped early after {stats['blocked_count']} 403/429 responses"
     else:
         for c in companies:
             c_row, res = _run_one(c)

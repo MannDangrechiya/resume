@@ -105,7 +105,13 @@ class TestMasterSystem(unittest.TestCase):
         insert_job_if_new(self.settings.db_path, url="https://real.in/careers", company="RealCo", role="Flutter", hr_email="careers@real.in")
         with get_conn(self.settings.db_path) as conn:
             jid = conn.execute("SELECT id FROM jobs WHERE url = 'https://real.in/careers'").fetchone()["id"]
-        update_job(self.settings.db_path, jid, status="QA_APPROVED")
+        update_job(
+            self.settings.db_path,
+            jid,
+            status="QA_APPROVED",
+            email_source_url="https://real.in/careers",
+            email_evidence="mailto:https://real.in/careers",
+        )
 
         mock_mx = MagicMock()
         mx_rec = MagicMock()

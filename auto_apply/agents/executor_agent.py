@@ -10,14 +10,17 @@ from db import (
     compute_application_hash,
     create_approval_request,
     get_conn,
+    is_approval_claimed_for_execution,
     is_domain_in_cooldown,
     is_job_approved,
     is_low_value_listing,
     mark_approval_executed,
+    mark_approval_manual_review,
     record_application_event,
     update_job,
 )
 from email_verifier import CLASS_VERIFIED_RECRUITING, verify_email
+from followup_scheduler import schedule_followup_draft
 from form_applier import apply_via_form
 from mailer import send_cold_email
 from tailor import TailoredApplication
@@ -26,19 +29,34 @@ logger = logging.getLogger(__name__)
 
 
 class ExecutorAgent:
-    """Executes email/form submission ONLY for jobs with status='QA_APPROVED'."""
+    """Executes email/form submission ONLY for jobs with status='QA_APPROVED' or claimed AWAITING_APPROVAL."""
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
 
-    def _is_qa_approved(self, job_id: int) -> bool:
+    def _is_qa_approved(
+        self,
+        job_id: int,
+        *,
+        claimed_request_id: int | None = None,
+        expected_hash: str = "",
+    ) -> bool:
         with get_conn(self.settings.db_path) as conn:
             row = conn.execute("SELECT status FROM jobs WHERE id = ?", (job_id,)).fetchone()
         if row is None:
             return False
         if row["status"] == "QA_APPROVED":
             return True
-        return row["status"] == "AWAITING_APPROVAL" and is_job_approved(self.settings.db_path, job_id)
+        if row["status"] == "AWAITING_APPROVAL":
+            if claimed_request_id is not None:
+                return is_approval_claimed_for_execution(
+                    self.settings.db_path,
+                    claimed_request_id,
+                    job_id,
+                    expected_hash=expected_hash,
+                )
+            return is_job_approved(self.settings.db_path, job_id)
+        return False
 
     def _queue_for_approval(
         self,
@@ -95,9 +113,11 @@ class ExecutorAgent:
         prepare_only: bool = False,
         cover_letter: str = "",
         answers_json: str = "",
+        claimed_request_id: int | None = None,
+        expected_hash: str = "",
     ) -> str:
-        if not self._is_qa_approved(job_id):
-            raise PermissionError(f"Refusing execution: job {job_id} is not QA_APPROVED.")
+        if not self._is_qa_approved(job_id, claimed_request_id=claimed_request_id, expected_hash=expected_hash):
+            raise PermissionError(f"Refusing execution: job {job_id} is not QA_APPROVED or claimed.")
         if is_low_value_listing(url, hr_email):
             update_job(self.settings.db_path, job_id, status="SKIPPED", error="Low-value search/homepage URL skipped")
             return "SKIPPED"
@@ -113,16 +133,29 @@ class ExecutorAgent:
                 resume_path=resume_str,
                 answers_json=answers_json,
             )
-            has_approval = approved or is_job_approved(self.settings.db_path, job_id, expected_hash=current_hash)
+            has_claimed = claimed_request_id is not None and is_approval_claimed_for_execution(
+                self.settings.db_path, claimed_request_id, job_id, expected_hash=current_hash
+            )
+            has_approval = has_claimed or approved or is_job_approved(self.settings.db_path, job_id, expected_hash=current_hash)
             needs_approval = prepare_only or ((not dry_run) and self.settings.require_explicit_approval and (not has_approval)) or (not self.settings.auto_send_emails and not dry_run)
             # 1. Verify email & cooldown BEFORE creating any approval request or sending.
             # Approval alone must NEVER override failed verification/QA.
+            with get_conn(self.settings.db_path) as conn:
+                prov_row = conn.execute(
+                    "SELECT email_source_url, email_evidence, email_confidence FROM jobs WHERE id = ?",
+                    (int(job_id),),
+                ).fetchone()
+            stored_src = str(prov_row["email_source_url"] or "") if prov_row else ""
+            stored_ev = str(prov_row["email_evidence"] or "") if prov_row else ""
+            stored_conf = str(prov_row["email_confidence"] or "") if prov_row else ""
+            is_manual_verified = stored_conf.strip().upper() == "MANUAL_VERIFIED"
             verification = verify_email(
                 hr_email,
-                source_url=url or "",
-                evidence="qa_approved_job",
+                source_url=stored_src or url or "",
+                evidence=stored_ev,
                 db_path=self.settings.db_path,
                 check_mx=True,
+                manual_verified=is_manual_verified,
             )
             if verification.classification != CLASS_VERIFIED_RECRUITING or not verification.send_allowed:
                 reason = f"Blocked by central email verifier ({verification.classification}, mx={verification.mx_status}): {verification.error}"
@@ -163,17 +196,29 @@ class ExecutorAgent:
                     content_hash=current_hash,
                 )
             # 3. Explicitly approved (or dry-run) -> execute via central send gate
-            send_cold_email(
-                self.settings,
-                to_email=verification.email,
-                subject=draft.email_subject,
-                body=draft.email_body,
-                source_url=url or "",
-                evidence="qa_approved_job",
-                dry_run=dry_run,
-            )
+            try:
+                send_cold_email(
+                    self.settings,
+                    to_email=verification.email,
+                    subject=draft.email_subject,
+                    body=draft.email_body,
+                    source_url=stored_src or url or "",
+                    evidence=stored_ev,
+                    dry_run=dry_run,
+                    manual_verified=is_manual_verified,
+                )
+            except Exception as exc:
+                if claimed_request_id is not None and not dry_run:
+                    mark_approval_manual_review(
+                        self.settings.db_path,
+                        claimed_request_id,
+                        job_id,
+                        reason=f"SMTP send failed or uncertain: {exc}",
+                    )
+                    return "MANUAL_REVIEW"
+                raise
             if not dry_run:
-                mark_approval_executed(self.settings.db_path, job_id)
+                mark_approval_executed(self.settings.db_path, job_id, request_id=claimed_request_id)
                 applied_ts = _ist_now()
                 update_job(
                     self.settings.db_path,
@@ -190,9 +235,15 @@ class ExecutorAgent:
                     event_type="SYSTEM_EMAIL_SEND_CONFIRMED",
                     channel="EMAIL",
                     target=verification.email,
+                    approval_request_id=claimed_request_id,
                     content_hash=current_hash,
                     applied_at=applied_ts,
-                    evidence="smtp_ssl_accepted",
+                    evidence=f"smtp_ssl_accepted; recipient={verification.email}; request_id={claimed_request_id or ''}",
+                )
+                schedule_followup_draft(
+                    self.settings.db_path,
+                    job_id,
+                    candidate_name=self.settings.applicant_name,
                 )
             return "APPLIED_EMAIL"
 
@@ -206,7 +257,10 @@ class ExecutorAgent:
                 resume_path=resume_str,
                 answers_json=answers_json,
             )
-            has_form_approval = approved or is_job_approved(self.settings.db_path, job_id, expected_hash=form_hash)
+            has_claimed_form = claimed_request_id is not None and is_approval_claimed_for_execution(
+                self.settings.db_path, claimed_request_id, job_id, expected_hash=form_hash
+            )
+            has_form_approval = has_claimed_form or approved or is_job_approved(self.settings.db_path, job_id, expected_hash=form_hash)
             needs_approval = prepare_only or ((not dry_run) and self.settings.require_explicit_approval and (not has_form_approval)) or (not self.settings.auto_submit_forms and not dry_run)
             # Never submit a real form without explicit approval: preview safely when needs_approval=True
             res = apply_via_form(
@@ -291,7 +345,7 @@ class ExecutorAgent:
                         dry_run=dry_run,
                     )
                     if not dry_run:
-                        mark_approval_executed(self.settings.db_path, job_id)
+                        mark_approval_executed(self.settings.db_path, job_id, request_id=claimed_request_id)
                         fb_applied_ts = _ist_now()
                         update_job(
                             self.settings.db_path,
@@ -310,9 +364,15 @@ class ExecutorAgent:
                             event_type="SYSTEM_EMAIL_SEND_CONFIRMED",
                             channel="EMAIL",
                             target=fb_check.email,
+                            approval_request_id=claimed_request_id,
                             content_hash=fb_hash,
                             applied_at=fb_applied_ts,
-                            evidence="smtp_ssl_accepted",
+                            evidence=f"smtp_ssl_accepted; recipient={fb_check.email}; request_id={claimed_request_id or ''}",
+                        )
+                        schedule_followup_draft(
+                            self.settings.db_path,
+                            job_id,
+                            candidate_name=self.settings.applicant_name,
                         )
                     return "APPLIED_EMAIL"
                 update_job(
@@ -340,21 +400,35 @@ class ExecutorAgent:
                 )
 
             final_form_status = res.status
-            if res.status == "SKIPPED" and res.error_code in ("ERR_AUTH_WALL", "ERR_NO_FORM"):
+            if res.status == "SKIPPED" and res.error_code in ("ERR_AUTH_WALL", "ERR_NO_FORM", "ERR_UNCERTAIN_SUBMISSION", "ERR_TIMEOUT"):
                 final_form_status = "MANUAL_REVIEW"
 
             if not dry_run and final_form_status == "APPLIED_FORM":
-                mark_approval_executed(self.settings.db_path, job_id)
+                mark_approval_executed(self.settings.db_path, job_id, request_id=claimed_request_id)
                 record_application_event(
                     self.settings.db_path,
                     job_id=job_id,
                     event_type="SYSTEM_FORM_SUBMISSION_CONFIRMED",
                     channel="FORM",
                     target=url,
+                    approval_request_id=claimed_request_id,
                     content_hash=form_hash,
                     applied_at=_ist_now(),
-                    evidence="playwright_confirmation_matched",
+                    evidence=f"playwright_confirmation_matched; target={url}; request_id={claimed_request_id or ''}",
                 )
+                schedule_followup_draft(
+                    self.settings.db_path,
+                    job_id,
+                    candidate_name=self.settings.applicant_name,
+                )
+            elif not dry_run and claimed_request_id is not None:
+                mark_approval_manual_review(
+                    self.settings.db_path,
+                    claimed_request_id,
+                    job_id,
+                    reason=res.error or f"Uncertain/non-confirmed form outcome ({final_form_status})",
+                )
+                final_form_status = "MANUAL_REVIEW"
             if not (dry_run and final_form_status == "APPLIED_FORM"):
                 update_job(
                     self.settings.db_path,

@@ -17,6 +17,13 @@ __pycache__/
 *.db-shm
 *.db-journal
 *.db.bak*
+*.sqlite
+*.sqlite3
+*.sqlite_backup*
+*-wal
+*-shm
+*-journal
+backups/
 
 # Persistent browser & WhatsApp profiles (contain login cookies/sessions)
 browser_profile/

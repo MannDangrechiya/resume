@@ -385,6 +385,7 @@ def init_db(db_path: Path) -> None:
             ("retry_count", "ALTER TABLE companies ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0"),
             ("next_retry_at", "ALTER TABLE companies ADD COLUMN next_retry_at TEXT NOT NULL DEFAULT ''"),
             ("confidence", "ALTER TABLE companies ADD COLUMN confidence INTEGER NOT NULL DEFAULT 0"),
+            ("last_error_category", "ALTER TABLE companies ADD COLUMN last_error_category TEXT NOT NULL DEFAULT ''"),
         ]
         for col_name, ddl in comp_migrations:
             if col_name not in comp_cols:
@@ -602,6 +603,30 @@ def init_db(db_path: Path) -> None:
             """
         )
 
+        # Phase 5A: Staged official career-source & ATS board candidates (never auto-activated)
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS staged_sources (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                company_id INTEGER DEFAULT NULL,
+                company_domain TEXT NOT NULL DEFAULT '',
+                company_name TEXT NOT NULL DEFAULT '',
+                source_kind TEXT NOT NULL,
+                candidate_url TEXT NOT NULL,
+                ats_provider TEXT NOT NULL DEFAULT '',
+                ats_slug TEXT NOT NULL DEFAULT '',
+                state TEXT NOT NULL DEFAULT 'CANDIDATE',
+                evidence_source_url TEXT NOT NULL DEFAULT '',
+                evidence_detail TEXT NOT NULL DEFAULT '',
+                error_category TEXT NOT NULL DEFAULT '',
+                validated_at TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE(company_domain, source_kind, candidate_url)
+            )
+            """
+        )
+
         run_cols = {r["name"] for r in conn.execute("PRAGMA table_info(runs)").fetchall()}
         if "qa_approved" not in run_cols:
             conn.execute("ALTER TABLE runs ADD COLUMN qa_approved INTEGER NOT NULL DEFAULT 0")
@@ -632,6 +657,7 @@ def init_db(db_path: Path) -> None:
             ("idx_discovery_query_runs_run", "CREATE INDEX IF NOT EXISTS idx_discovery_query_runs_run ON discovery_query_runs(run_id, provider)"),
             ("idx_application_events_job", "CREATE INDEX IF NOT EXISTS idx_application_events_job ON application_events(job_id, event_type)"),
             ("idx_follow_ups_job_status", "CREATE INDEX IF NOT EXISTS idx_follow_ups_job_status ON follow_ups(job_id, status)"),
+            ("idx_staged_sources_state", "CREATE INDEX IF NOT EXISTS idx_staged_sources_state ON staged_sources(state, company_domain)"),
         ]
         for idx_name, ddl in index_ddls:
             if idx_name not in existing_indexes:
@@ -1336,6 +1362,7 @@ def upsert_company(
     retry_count: int | None = None,
     next_retry_at: str = "",
     confidence: int | None = None,
+    last_error_category: str = "",
 ) -> int | None:
     dom = (company_domain or "").strip().lower().removeprefix("www.")
     if not dom:
@@ -1364,6 +1391,7 @@ def upsert_company(
                     verification_reason = CASE WHEN ? != '' THEN ? ELSE verification_reason END,
                     last_success_at = CASE WHEN ? != '' THEN ? ELSE last_success_at END,
                     last_error = ?,
+                    last_error_category = ?,
                     retry_count = COALESCE(?, retry_count),
                     next_retry_at = ?,
                     confidence = COALESCE(?, confidence),
@@ -1387,6 +1415,7 @@ def upsert_company(
                     verification_reason, verification_reason,
                     last_success_at, last_success_at,
                     last_error,
+                    last_error_category,
                     retry_count,
                     next_retry_at,
                     confidence,
@@ -1401,15 +1430,15 @@ def upsert_company(
                 company_domain, normalized_name, name, official_url, career_url,
                 ats_provider, ats_slug, location, city, company_size, is_mnc,
                 source, source_evidence, verified, verification_status, verification_reason,
-                last_success_at, last_error, retry_count, next_retry_at, confidence,
+                last_success_at, last_error, last_error_category, retry_count, next_retry_at, confidence,
                 first_discovered_at, last_checked_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 dom, normalized_name, name, official_url, career_url,
                 ats_provider, ats_slug, location, city, company_size or "UNKNOWN",
                 1 if is_mnc else 0, source, source_evidence, 1 if verified else 0,
-                eff_vstatus, verification_reason, last_success_at, last_error,
+                eff_vstatus, verification_reason, last_success_at, last_error, last_error_category,
                 int(retry_count or 0), next_retry_at, int(confidence or 0), now, now,
             ),
         )
@@ -1604,6 +1633,8 @@ def upsert_verified_vacancy(
     published_at: str = "",
     salary_text: str = "",
     employment_type: str = "",
+    email_source_url: str = "",
+    email_evidence: str = "",
     duplicate_of_id: int | None = None,
 ) -> tuple[int, bool]:
     """Insert or idempotently update a discovered vacancy WITHOUT overwriting application history.
@@ -1666,6 +1697,8 @@ def upsert_verified_vacancy(
                     published_at = CASE WHEN ? != '' THEN ? ELSE published_at END,
                     salary_text = CASE WHEN ? != '' THEN ? ELSE salary_text END,
                     employment_type = CASE WHEN ? != '' THEN ? ELSE employment_type END,
+                    email_source_url = CASE WHEN email_source_url = '' AND ? != '' THEN ? ELSE email_source_url END,
+                    email_evidence = CASE WHEN email_evidence = '' AND ? != '' THEN ? ELSE email_evidence END,
                     last_checked_at = ?,
                     updated_at = ?
                 WHERE id = ?
@@ -1697,6 +1730,8 @@ def upsert_verified_vacancy(
                     published_at, published_at,
                     salary_text.strip(), salary_text.strip(),
                     employment_type.strip(), employment_type.strip(),
+                    email_source_url.strip(), email_source_url.strip(),
+                    email_evidence.strip(), email_evidence.strip(),
                     now,
                     now,
                     target_id,
@@ -1716,6 +1751,7 @@ def upsert_verified_vacancy(
                     verification_confidence, last_checked_at, match_category,
                     match_breakdown_json, match_explanation, published_at,
                     salary_text, employment_type,
+                    email_source_url, email_evidence,
                     created_at, updated_at
                 ) VALUES (
                     ?, ?, ?, ?, ?, ?, ?,
@@ -1726,6 +1762,7 @@ def upsert_verified_vacancy(
                     ?, ?, ?,
                     ?, ?, ?,
                     ?, ?, ?,
+                    ?, ?,
                     ?, ?,
                     ?, ?
                 )
@@ -1740,6 +1777,7 @@ def upsert_verified_vacancy(
                     int(verification_confidence), now, match_category,
                     match_breakdown_json, match_explanation, published_at,
                     salary_text.strip(), employment_type.strip(),
+                    email_source_url.strip(), email_evidence.strip(),
                     now, now,
                 ),
             )
@@ -2230,12 +2268,314 @@ def get_discovery_health(db_path: Path) -> dict[str, Any]:
         return {"providers": providers_out, "missing_fields": missing}
 
 
-def mark_approval_executed(db_path: Path, job_id: int) -> None:
+def mark_approval_executed(db_path: Path, job_id: int, *, request_id: int | None = None) -> None:
+    now = _ist_now()
+    with get_conn(db_path) as conn:
+        if request_id is not None:
+            conn.execute(
+                """
+                UPDATE approval_requests
+                SET status = 'EXECUTED', decided_at = COALESCE(NULLIF(decided_at, ''), ?)
+                WHERE id = ? AND job_id = ? AND status IN ('APPROVED', 'EXECUTING')
+                """,
+                (now, int(request_id), int(job_id)),
+            )
+        else:
+            conn.execute(
+                "UPDATE approval_requests SET status = 'EXECUTED' WHERE job_id = ? AND status IN ('APPROVED', 'EXECUTING')",
+                (int(job_id),),
+            )
+
+
+def claim_approval_for_execution(
+    db_path: Path,
+    request_id: int,
+    *,
+    expected_hash: str,
+) -> tuple[bool, str]:
+    """Atomically transition an APPROVED request -> EXECUTING inside a SQLite BEGIN IMMEDIATE transaction.
+
+    Prevents concurrent workers or repeated runs from executing the same approval twice.
+    """
+    if not db_path.exists():
+        return False, "db_missing"
+    eff_hash = (expected_hash or "").strip()
+    if not eff_hash:
+        return False, "missing_expected_hash"
+    now = _ist_now()
+    conn = sqlite3.connect(str(db_path), timeout=10.0, isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("PRAGMA busy_timeout = 5000")
+        conn.execute("BEGIN IMMEDIATE")
+        req = conn.execute(
+            "SELECT id, job_id, status, content_hash FROM approval_requests WHERE id = ?",
+            (int(request_id),),
+        ).fetchone()
+        if req is None:
+            conn.execute("ROLLBACK")
+            return False, "request_not_found"
+        req_status = str(req["status"] or "")
+        if req_status == "EXECUTING":
+            conn.execute("ROLLBACK")
+            return False, "already_executing"
+        if req_status == "EXECUTED":
+            conn.execute("ROLLBACK")
+            return False, "already_executed"
+        if req_status != "APPROVED":
+            conn.execute("ROLLBACK")
+            return False, f"invalid_request_status:{req_status}"
+        stored_hash = str(req["content_hash"] or "").strip()
+        if not stored_hash or stored_hash != eff_hash:
+            conn.execute("ROLLBACK")
+            return False, "content_hash_mismatch"
+
+        job = conn.execute(
+            "SELECT id, status FROM jobs WHERE id = ?",
+            (int(req["job_id"]),),
+        ).fetchone()
+        if job is None:
+            conn.execute("ROLLBACK")
+            return False, "job_not_found"
+        if str(job["status"] or "") != "AWAITING_APPROVAL":
+            conn.execute("ROLLBACK")
+            return False, f"invalid_job_status:{job['status']}"
+
+        cur = conn.execute(
+            """
+            UPDATE approval_requests
+            SET status = 'EXECUTING', note = ?
+            WHERE id = ? AND status = 'APPROVED' AND content_hash = ?
+            """,
+            (f"Claimed for execution at {now}", int(request_id), eff_hash),
+        )
+        if cur.rowcount != 1:
+            conn.execute("ROLLBACK")
+            return False, "claim_conflict"
+        conn.execute("COMMIT")
+        return True, "claimed"
+    except Exception:
+        try:
+            conn.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+        raise
+    finally:
+        conn.close()
+
+
+def is_approval_claimed_for_execution(
+    db_path: Path,
+    request_id: int,
+    job_id: int,
+    *,
+    expected_hash: str,
+) -> bool:
+    """Return True ONLY when `request_id` is in EXECUTING state for `job_id` with matching `expected_hash`."""
+    if not db_path.exists() or not expected_hash:
+        return False
+    with get_conn(db_path) as conn:
+        row = conn.execute(
+            "SELECT status, content_hash FROM approval_requests WHERE id = ? AND job_id = ?",
+            (int(request_id), int(job_id)),
+        ).fetchone()
+        if row is None:
+            return False
+        return str(row["status"] or "") == "EXECUTING" and str(row["content_hash"] or "").strip() == expected_hash.strip()
+
+
+def mark_approval_manual_review(
+    db_path: Path,
+    request_id: int,
+    job_id: int,
+    *,
+    reason: str,
+) -> None:
+    """Route an interrupted/uncertain/failed approval request and its job to MANUAL_REVIEW."""
+    now = _ist_now()
     with get_conn(db_path) as conn:
         conn.execute(
-            "UPDATE approval_requests SET status = 'EXECUTED' WHERE job_id = ? AND status = 'APPROVED'",
-            (int(job_id),),
+            """
+            UPDATE approval_requests
+            SET status = 'MANUAL_REVIEW', note = ?, decided_at = COALESCE(NULLIF(decided_at, ''), ?)
+            WHERE id = ? AND status IN ('APPROVED', 'EXECUTING')
+            """,
+            (reason.strip(), now, int(request_id)),
         )
+        conn.execute(
+            """
+            UPDATE jobs
+            SET status = 'MANUAL_REVIEW', error = ?, updated_at = ?
+            WHERE id = ? AND status IN ('AWAITING_APPROVAL', 'QA_APPROVED')
+            """,
+            (reason.strip(), now, int(job_id)),
+        )
+
+
+def list_stale_executing_approvals(
+    db_path: Path,
+    *,
+    stale_after_minutes: int = 15,
+) -> list[dict[str, Any]]:
+    """Read-only report of interrupted/stale EXECUTING approval requests (never retries or mutates)."""
+    if not db_path.exists():
+        return []
+    now = datetime.now(IST)
+    out: list[dict[str, Any]] = []
+    with get_conn(db_path) as conn:
+        rows = conn.execute(
+            """
+            SELECT a.id AS request_id, a.job_id, a.channel, a.target, a.note,
+                   a.created_at, a.decided_at, j.company, j.role, j.updated_at AS job_updated_at
+            FROM approval_requests a
+            LEFT JOIN jobs j ON j.id = a.job_id
+            WHERE a.status = 'EXECUTING'
+            ORDER BY a.id ASC
+            """
+        ).fetchall()
+    for r in rows:
+        note = str(r["note"] or "")
+        claimed_ts = ""
+        m = re.search(r"Claimed for execution at\s+(\S+)", note)
+        if m:
+            claimed_ts = m.group(1).strip()
+        ref_ts = claimed_ts or str(r["job_updated_at"] or "") or str(r["decided_at"] or "") or str(r["created_at"] or "")
+        age_minutes: float | None = None
+        is_stale = True
+        if ref_ts:
+            try:
+                dt = datetime.fromisoformat(ref_ts)
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=IST)
+                age_minutes = round(max(0.0, (now - dt.astimezone(IST)).total_seconds() / 60.0), 1)
+                is_stale = age_minutes >= max(0, int(stale_after_minutes))
+            except ValueError:
+                pass
+        out.append(
+            {
+                "request_id": int(r["request_id"]),
+                "job_id": int(r["job_id"]),
+                "company": str(r["company"] or ""),
+                "role": str(r["role"] or ""),
+                "channel": str(r["channel"] or ""),
+                "target": str(r["target"] or ""),
+                "claimed_at": ref_ts,
+                "age_minutes": age_minutes,
+                "is_stale": is_stale,
+                "note": note,
+            }
+        )
+    return out
+
+
+STAGED_SOURCE_STATES = frozenset(
+    {"CANDIDATE", "VALIDATED_OFFICIAL", "NEEDS_MANUAL_REVIEW", "REJECTED", "BLOCKED", "STALE"}
+)
+
+
+def upsert_staged_source(
+    db_path: Path,
+    *,
+    company_id: int | None = None,
+    company_domain: str,
+    company_name: str = "",
+    source_kind: str,
+    candidate_url: str,
+    ats_provider: str = "",
+    ats_slug: str = "",
+    state: str = "CANDIDATE",
+    evidence_source_url: str = "",
+    evidence_detail: str = "",
+    error_category: str = "",
+    validated_at: str = "",
+) -> int:
+    """Idempotently stage or update a recovered career-page or ATS board candidate."""
+    st = state.strip().upper()
+    if st not in STAGED_SOURCE_STATES:
+        raise ValueError(f"Invalid staged_source state: {state}")
+    dom = (company_domain or "").strip().lower().removeprefix("www.")
+    kind = source_kind.strip().upper()
+    url = candidate_url.strip()
+    now = _ist_now()
+    with get_conn(db_path) as conn:
+        existing = conn.execute(
+            "SELECT id FROM staged_sources WHERE company_domain = ? AND source_kind = ? AND candidate_url = ?",
+            (dom, kind, url),
+        ).fetchone()
+        if existing is not None:
+            conn.execute(
+                """
+                UPDATE staged_sources
+                SET company_id = COALESCE(?, company_id),
+                    company_name = CASE WHEN ? != '' THEN ? ELSE company_name END,
+                    ats_provider = CASE WHEN ? != '' THEN ? ELSE ats_provider END,
+                    ats_slug = CASE WHEN ? != '' THEN ? ELSE ats_slug END,
+                    state = ?,
+                    evidence_source_url = CASE WHEN ? != '' THEN ? ELSE evidence_source_url END,
+                    evidence_detail = CASE WHEN ? != '' THEN ? ELSE evidence_detail END,
+                    error_category = ?,
+                    validated_at = CASE WHEN ? != '' THEN ? ELSE validated_at END,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    company_id,
+                    company_name.strip(), company_name.strip(),
+                    ats_provider.strip(), ats_provider.strip(),
+                    ats_slug.strip(), ats_slug.strip(),
+                    st,
+                    evidence_source_url.strip(), evidence_source_url.strip(),
+                    evidence_detail.strip(), evidence_detail.strip(),
+                    error_category.strip(),
+                    validated_at.strip(), validated_at.strip(),
+                    now,
+                    int(existing["id"]),
+                ),
+            )
+            return int(existing["id"])
+        cur = conn.execute(
+            """
+            INSERT INTO staged_sources (
+                company_id, company_domain, company_name, source_kind, candidate_url,
+                ats_provider, ats_slug, state, evidence_source_url, evidence_detail,
+                error_category, validated_at, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                company_id,
+                dom,
+                company_name.strip(),
+                kind,
+                url,
+                ats_provider.strip(),
+                ats_slug.strip(),
+                st,
+                evidence_source_url.strip(),
+                evidence_detail.strip(),
+                error_category.strip(),
+                validated_at.strip(),
+                now,
+                now,
+            ),
+        )
+        return int(cur.lastrowid)
+
+
+def list_staged_sources(db_path: Path, *, state: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
+    if not db_path.exists():
+        return []
+    with get_conn(db_path) as conn:
+        if state:
+            rows = conn.execute(
+                "SELECT * FROM staged_sources WHERE state = ? ORDER BY id DESC LIMIT ?",
+                (state.strip().upper(), int(limit)),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM staged_sources ORDER BY id DESC LIMIT ?",
+                (int(limit),),
+            ).fetchall()
+        return [dict(r) for r in rows]
 
 
 def cancel_approval_request(db_path: Path, request_id: int, *, note: str = "Cancelled by user") -> bool:

@@ -703,6 +703,24 @@ def _load_db_data(db_path: Path, proofs_dir: Path, resume_root: Path | None = No
                 for r in conn.execute("SELECT * FROM gmail_events ORDER BY id DESC LIMIT 200").fetchall():
                     gmail_events_out.append(dict(r))
 
+            followups_out: list[dict[str, Any]] = []
+            if "follow_ups" in tables:
+                for r in conn.execute(
+                    """
+                    SELECT f.id, f.job_id, f.provenance_event_id, f.channel, f.target,
+                           f.due_at, f.timezone, f.status, f.cancel_reason, f.created_at,
+                           j.company, j.role
+                    FROM follow_ups f
+                    LEFT JOIN jobs j ON j.id = f.job_id
+                    ORDER BY f.id DESC LIMIT 200
+                    """
+                ).fetchall():
+                    followups_out.append(dict(r))
+
+            from db import list_stale_executing_approvals
+
+            stale_exec_out = list_stale_executing_approvals(db_path) if "approval_requests" in tables else []
+
             if "job_sources" in tables:
                 for r in conn.execute("SELECT job_id, source, source_url FROM job_sources ORDER BY id ASC").fetchall():
                     sources_by_job.setdefault(int(r["job_id"]), []).append(f"{r['source']}: {r['source_url']}")
@@ -926,6 +944,8 @@ def _load_db_data(db_path: Path, proofs_dir: Path, resume_root: Path | None = No
         "companies": companies_out,
         "approval_requests": approvals_out,
         "gmail_events": gmail_events_out,
+        "follow_ups": followups_out,
+        "stale_executing": stale_exec_out,
         "coverage_stats": coverage_stats,
         "discovery_health": discovery_health,
         "tracker_sheets": tracker_sheets,
@@ -2945,6 +2965,28 @@ def _render_html(payload: dict[str, Any]) -> str:
             <tbody id="p46-approvals-tbody"></tbody>
           </table>
         </div>
+        <div style="margin-top:14px;">
+          <h4 style="margin:6px 0;">Follow-up Drafts (Read-Only — Never Auto-Sent)</h4>
+          <div style="overflow-x:auto;">
+            <table class="jobs-table" style="width:100%;">
+              <thead>
+                <tr><th>ID</th><th>Job / Company</th><th>Channel &amp; Target</th><th>Due At (IST)</th><th>State</th><th>Provenance Event</th></tr>
+              </thead>
+              <tbody id="p46-followups-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+        <div style="margin-top:14px;">
+          <h4 style="margin:6px 0;">Stale / Interrupted EXECUTING Approvals (Read-Only — Manual Reconciliation Required)</h4>
+          <div style="overflow-x:auto;">
+            <table class="jobs-table" style="width:100%;">
+              <thead>
+                <tr><th>Req #</th><th>Job #</th><th>Company / Role</th><th>Channel &amp; Target</th><th>Claimed At</th><th>Age (min)</th></tr>
+              </thead>
+              <tbody id="p46-stale-exec-tbody"></tbody>
+            </table>
+          </div>
+        </div>
       </div>
 
       <div id="p46-gmail-panel" style="display:none;">
@@ -3210,6 +3252,30 @@ def _render_html(payload: dict[str, Any]) -> str:
         }}).join("") || `<tr><td colspan="7" class="muted">No approval requests queued yet.</td></tr>`;
         appBody.querySelectorAll(".p46-app-act").forEach(btn => btn.addEventListener("click", () => postApprovalAction(btn.dataset.ep, Number(btn.dataset.id), btn.dataset.hash, btn)));
       }};
+      const fuBody = document.getElementById("p46-followups-tbody");
+      if (fuBody) {{
+        const fuList = P46_DATA.follow_ups || [];
+        fuBody.innerHTML = fuList.map(f => `<tr>
+          <td>#${{esc46(f.id)}}</td>
+          <td><strong>${{esc46(f.company || "—")}}</strong><div class="muted" style="font-size:11px;">Job #${{esc46(f.job_id)}} · ${{esc46(f.role || "—")}}</div></td>
+          <td><span class="tag">${{esc46(f.channel)}}</span> <span style="font-size:11px;">${{esc46(f.target)}}</span></td>
+          <td style="font-size:11px;">${{esc46(f.due_at)}}</td>
+          <td><span class="tag">${{esc46(f.status)}}</span>${{f.cancel_reason ? `<div class="muted" style="font-size:10px;">${{esc46(f.cancel_reason)}}</div>` : ""}}</td>
+          <td>#${{esc46(f.provenance_event_id)}}</td>
+        </tr>`).join("") || `<tr><td colspan="6" class="muted">No follow-up drafts scheduled.</td></tr>`;
+      }}
+      const staleBody = document.getElementById("p46-stale-exec-tbody");
+      if (staleBody) {{
+        const staleList = P46_DATA.stale_executing || [];
+        staleBody.innerHTML = staleList.map(s => `<tr>
+          <td>#${{esc46(s.request_id)}}</td>
+          <td>#${{esc46(s.job_id)}}</td>
+          <td><strong>${{esc46(s.company || "—")}}</strong><div class="muted" style="font-size:11px;">${{esc46(s.role || "—")}}</div></td>
+          <td><span class="tag">${{esc46(s.channel)}}</span> <span style="font-size:11px;">${{esc46(s.target)}}</span></td>
+          <td style="font-size:11px;">${{esc46(s.claimed_at || "—")}}</td>
+          <td>${{esc46(s.age_minutes != null ? s.age_minutes : "—")}}</td>
+        </tr>`).join("") || `<tr><td colspan="6" class="muted">No stale/interrupted EXECUTING approvals.</td></tr>`;
+      }}
       const postApprovalAction = async (endpoint, reqId, contentHash, btnEl) => {{
         const rowEl = btnEl ? btnEl.closest("tr") : null;
         const rowBtns = rowEl ? Array.from(rowEl.querySelectorAll(".p46-app-act")) : [];

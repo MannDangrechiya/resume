@@ -146,6 +146,7 @@ class TestAutoProgressionLifecycle(unittest.TestCase):
             description="0-2 years Flutter, Dart, Firebase.",
             hr_email="hr@retryco.in",
             is_open=True,
+            source_evidence="mailto:https://retryco.in/careers",
         )
         ingest_vacancies(self.settings.db_path, [vac])
 

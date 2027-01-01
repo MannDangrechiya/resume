@@ -247,6 +247,9 @@ class VerificationResult:
     evidence: str = ""
     error: str = ""
     verified_at: str = ""
+    extraction_method: str = ""
+    recruiting_context: bool = False
+    manual_verified: bool = False
 
     def to_db_kwargs(self) -> dict[str, object]:
         return {
@@ -478,17 +481,132 @@ def email_quality_score(
     return max(0, min(100, score))
 
 
-def has_credible_source(source_url: str, evidence: str = "") -> bool:
-    """Return True if the email has a verifiable http(s) URL or explicit curated source."""
-    url = (source_url or "").strip().lower()
-    ev = (evidence or "").strip().lower()
-    if url.startswith(("http://", "https://")):
+AGGREGATOR_SOURCE_DOMAINS = (
+    "simplyhired.com",
+    "simplyhired.co.in",
+    "indeed.com",
+    "indeed.co.in",
+    "naukri.com",
+    "linkedin.com",
+    "glassdoor.com",
+    "glassdoor.co.in",
+    "internshala.com",
+    "wellfound.com",
+    "angel.co",
+    "cutshort.io",
+    "instahyre.com",
+    "hirist.tech",
+    "hirist.com",
+    "foundit.in",
+    "monsterindia.com",
+    "shine.com",
+    "timesjobs.com",
+    "apna.co",
+    "workindia.in",
+    "ziprecruiter.com",
+    "ambitionbox.com",
+    "clutch.co",
+    "goodfirms.co",
+    "justdial.com",
+    "sulekha.com",
+    "indiamart.com",
+)
+
+STRUCTURED_EXTRACTION_PREFIXES = (
+    "mailto:",
+    "visible_text:",
+    "form_fallback_visible_dom",
+    "official_career_jsonld",
+    "greenhouse_public_api:",
+    "lever_public_api:",
+    "ashby_public_api:",
+    "smartrecruiters_public_api:",
+    "keka_public_api:",
+    "ats_api:",
+)
+
+RECRUITING_CONTEXT_URL_MARKERS = (
+    "career",
+    "careers",
+    "job",
+    "jobs",
+    "hiring",
+    "hire",
+    "join",
+    "apply",
+    "talent",
+    "recruit",
+    "opening",
+    "openings",
+    "vacancy",
+    "vacancies",
+    "greenhouse.io",
+    "lever.co",
+    "ashbyhq.com",
+    "smartrecruiters.com",
+    "workable.com",
+    "keka.com",
+)
+
+RECRUITING_CONTEXT_TEXT_RE = re.compile(
+    r"\b(apply|application|career|careers|hiring|recruit|recruiting|recruitment|talent|resume|cv|vacancy|opening)\b",
+    re.IGNORECASE,
+)
+
+
+def is_aggregator_source_url(source_url: str) -> bool:
+    """Return True if source_url points to a job board / aggregator / directory."""
+    dom = extract_domain(source_url)
+    if not dom:
+        return False
+    return any(dom == agg or dom.endswith(f".{agg}") for agg in AGGREGATOR_SOURCE_DOMAINS)
+
+
+def extract_extraction_method(evidence: str, *, manual_verified: bool = False) -> str:
+    """Return the normalized extraction method from structured evidence, or '' if unprovenanced."""
+    if manual_verified:
+        return "manual_verified"
+    ev = (evidence or "").strip()
+    low = ev.lower()
+    for pref in STRUCTURED_EXTRACTION_PREFIXES:
+        if low.startswith(pref):
+            return pref.rstrip(":")
+    return ""
+
+
+def has_recruiting_context(source_url: str, evidence: str = "", context_text: str = "") -> bool:
+    """Return True when URL or surrounding evidence demonstrates an application/recruiting context."""
+    url_low = (source_url or "").strip().lower()
+    ev_low = (evidence or "").strip().lower()
+    if any(m in url_low for m in RECRUITING_CONTEXT_URL_MARKERS):
         return True
-    if url.startswith("mailto:") and ev in ("companies_xlsx", "manual_dashboard", "curated_verified"):
+    if ev_low.startswith(("form_fallback_visible_dom", "official_career_jsonld", "greenhouse_public_api:", "lever_public_api:", "ashby_public_api:", "smartrecruiters_public_api:", "keka_public_api:", "ats_api:")):
         return True
-    if ev in ("companies_xlsx", "manual_dashboard", "curated_verified"):
+    if context_text and RECRUITING_CONTEXT_TEXT_RE.search(context_text):
         return True
     return False
+
+
+def has_credible_source(
+    source_url: str,
+    evidence: str = "",
+    *,
+    manual_verified: bool = False,
+    context_text: str = "",
+) -> bool:
+    """Fail-closed provenance check: requires structured extraction + non-aggregator URL + recruiting context,
+    or explicit manual_verified=True."""
+    url = (source_url or "").strip().lower()
+    if is_aggregator_source_url(url):
+        return False
+    if manual_verified:
+        return True
+    if not url.startswith(("http://", "https://")):
+        return False
+    method = extract_extraction_method(evidence, manual_verified=False)
+    if not method:
+        return False
+    return has_recruiting_context(url, evidence, context_text)
 
 
 def check_domain_mx(
@@ -560,11 +678,15 @@ def verify_email(
     db_path: Path | None = None,
     check_mx: bool = True,
     use_cache: bool = True,
+    manual_verified: bool = False,
+    context_text: str = "",
 ) -> VerificationResult:
-    """Central verification gate for all candidate email addresses."""
+    """Central fail-closed verification gate for all candidate email addresses."""
     now = _ist_now()
     email = normalize_email(raw_email)
     domain = extract_domain(email) if "@" in email else ""
+    extraction_method = extract_extraction_method(evidence, manual_verified=manual_verified)
+    recruiting_ctx = has_recruiting_context(source_url, evidence, context_text)
 
     if not is_valid_syntax(email):
         return VerificationResult(
@@ -577,6 +699,9 @@ def verify_email(
             evidence=evidence,
             error=f"Invalid email syntax: {raw_email}",
             verified_at=now,
+            extraction_method=extraction_method,
+            recruiting_context=recruiting_ctx,
+            manual_verified=manual_verified,
         )
 
     local_part = email.rsplit("@", 1)[0]
@@ -592,6 +717,9 @@ def verify_email(
             evidence=evidence,
             error=f"Blocked placeholder/example domain: {domain}",
             verified_at=now,
+            extraction_method=extraction_method,
+            recruiting_context=recruiting_ctx,
+            manual_verified=manual_verified,
         )
 
     if is_blacklisted_bounce_email(email, db_path):
@@ -605,15 +733,28 @@ def verify_email(
             evidence=evidence,
             error=f"Email previously bounced or marked invalid: {email}",
             verified_at=now,
+            extraction_method=extraction_method,
+            recruiting_context=recruiting_ctx,
+            manual_verified=manual_verified,
         )
 
-    credible = has_credible_source(source_url, evidence)
-    cache_key = (email, bool(check_mx), credible)
+    credible = has_credible_source(
+        source_url,
+        evidence,
+        manual_verified=manual_verified,
+        context_text=context_text,
+    )
+    cache_key = (email, bool(check_mx), credible, bool(manual_verified))
     if use_cache:
         cached = _cache_get(_VERIFY_EMAIL_CACHE, cache_key)
         if cached is not _CACHE_MISSING:
             assert isinstance(cached, VerificationResult)
-            return replace(cached, source_url=source_url, evidence=evidence or cached.evidence)
+            return replace(
+                cached,
+                source_url=source_url,
+                evidence=evidence or cached.evidence,
+                manual_verified=bool(manual_verified),
+            )
 
     def _finish(result: VerificationResult) -> VerificationResult:
         if use_cache and result.mx_status in ("SKIPPED", "MX_OK", "NO_MX", "NXDOMAIN", "INVALID_DOMAIN"):
@@ -697,9 +838,12 @@ def verify_email(
                     mx_status=mx_status,
                     mx_hosts=mx_hosts,
                     source_url=source_url,
-                    evidence=evidence or "recruiting_mailbox_on_credible_source",
+                    evidence=evidence or ("manual_verified" if manual_verified else "recruiting_mailbox_on_credible_source"),
                     error="",
                     verified_at=now,
+                    extraction_method=extraction_method,
+                    recruiting_context=recruiting_ctx,
+                    manual_verified=manual_verified,
                 )
             )
         return _finish(
@@ -712,8 +856,11 @@ def verify_email(
                 mx_hosts=mx_hosts,
                 source_url=source_url,
                 evidence=evidence,
-                error="Recruiting-style address lacks credible source URL/evidence",
+                error="Email lacks verified extraction/publication evidence or is from an aggregator/non-recruiting source",
                 verified_at=now,
+                extraction_method=extraction_method,
+                recruiting_context=recruiting_ctx,
+                manual_verified=manual_verified,
             )
         )
 

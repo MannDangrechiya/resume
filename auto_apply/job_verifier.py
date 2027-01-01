@@ -650,7 +650,14 @@ class Deduplicator:
     def load_from_db(self, db_path: Path) -> None:
         with get_conn(db_path) as conn:
             rows = conn.execute(
-                "SELECT id, url, company, role, job_location, ats_provider, ats_job_id FROM jobs"
+                """
+                SELECT id, url, official_listing_url, application_url,
+                       company, role, job_location, ats_provider, ats_job_id
+                FROM jobs
+                """
+            ).fetchall()
+            src_rows = conn.execute(
+                "SELECT job_id, source_url, ats_provider, ats_job_id FROM job_sources"
             ).fetchall()
         for r in rows:
             jid = int(r["id"])
@@ -658,14 +665,24 @@ class Deduplicator:
             ats_id = str(r["ats_job_id"] or "").strip()
             if ats_p and ats_id:
                 self._by_ats[(ats_p, ats_id)] = jid
-            url = normalize_url(str(r["url"] or ""))
-            if url:
-                self._by_url[url] = jid
+            for col in ("url", "official_listing_url", "application_url"):
+                u = normalize_url(str(r[col] or ""))
+                if u:
+                    self._by_url[u] = jid
             comp = normalize_company_name(str(r["company"] or ""))
             title = normalize_job_title(str(r["role"] or ""))
             loc = normalize_job_title(str(r["job_location"] or ""))
             if comp and title:
                 self._by_key[(comp, title, loc)] = jid
+        for sr in src_rows:
+            jid = int(sr["job_id"])
+            ats_p = str(sr["ats_provider"] or "").strip().lower()
+            ats_id = str(sr["ats_job_id"] or "").strip()
+            if ats_p and ats_id:
+                self._by_ats[(ats_p, ats_id)] = jid
+            su = normalize_url(str(sr["source_url"] or ""))
+            if su:
+                self._by_url[su] = jid
 
     def find_duplicate(self, vacancy: DiscoveredVacancy) -> int | None:
         # 1. Exact ATS provider + ATS job ID
@@ -674,10 +691,11 @@ class Deduplicator:
             if hit is not None:
                 return hit
 
-        # 2. Canonical official/listing URL
-        norm_url = normalize_url(vacancy.listing_url)
-        if norm_url and norm_url in self._by_url:
-            return self._by_url[norm_url]
+        # 2. Canonical official/listing/application URL
+        for raw_u in (vacancy.listing_url, vacancy.application_url):
+            norm_url = normalize_url(raw_u)
+            if norm_url and norm_url in self._by_url:
+                return self._by_url[norm_url]
 
         # 3. Normalized (company, title, location)
         comp = normalize_company_name(vacancy.company)
@@ -698,9 +716,10 @@ class Deduplicator:
     def register(self, job_id: int, vacancy: DiscoveredVacancy) -> None:
         if vacancy.ats_provider and vacancy.ats_job_id:
             self._by_ats[(vacancy.ats_provider.lower(), vacancy.ats_job_id.strip())] = job_id
-        norm_url = normalize_url(vacancy.listing_url)
-        if norm_url:
-            self._by_url[norm_url] = job_id
+        for raw_u in (vacancy.listing_url, vacancy.application_url):
+            norm_url = normalize_url(raw_u)
+            if norm_url:
+                self._by_url[norm_url] = job_id
         comp = normalize_company_name(vacancy.company)
         title = normalize_job_title(vacancy.title)
         loc = normalize_job_title(vacancy.location)

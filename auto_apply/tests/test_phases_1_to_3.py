@@ -247,15 +247,30 @@ class TestPhase3CentralEmailVerification(unittest.TestCase):
 
     def test_1_valid_recruiting_email_with_credible_source_and_mx(self) -> None:
         with self._patch_mx():
-            res = verify_email("careers@realcorp.in", source_url="https://realcorp.in/careers", db_path=self.settings.db_path)
+            res = verify_email(
+                "careers@realcorp.in",
+                source_url="https://realcorp.in/careers",
+                evidence="mailto:https://realcorp.in/careers",
+                db_path=self.settings.db_path,
+            )
         self.assertEqual(res.classification, CLASS_VERIFIED_RECRUITING)
         self.assertTrue(res.send_allowed)
         self.assertEqual(res.mx_status, "MX_OK")
 
     def test_2_valid_generic_email_with_credible_source(self) -> None:
         with self._patch_mx():
-            res = verify_email("info@realcorp.in", source_url="https://realcorp.in/contact", db_path=self.settings.db_path)
-            res_hello = verify_email("hello@realcorp.in", source_url="https://realcorp.in/contact", db_path=self.settings.db_path)
+            res = verify_email(
+                "info@realcorp.in",
+                source_url="https://realcorp.in/careers",
+                evidence="mailto:https://realcorp.in/careers",
+                db_path=self.settings.db_path,
+            )
+            res_hello = verify_email(
+                "hello@realcorp.in",
+                source_url="https://realcorp.in/careers",
+                evidence="mailto:https://realcorp.in/careers",
+                db_path=self.settings.db_path,
+            )
         self.assertEqual(res.classification, CLASS_PUBLISHED_GENERIC)
         self.assertFalse(res.send_allowed)
         self.assertEqual(res_hello.classification, CLASS_PUBLISHED_GENERIC)
@@ -381,6 +396,7 @@ class TestPhase3CentralEmailVerification(unittest.TestCase):
                 subject="Flutter Developer Application",
                 body="Hi Hiring Team,\n\nI am applying for Flutter Developer.",
                 source_url="https://realcorp.in/careers",
+                evidence="mailto:https://realcorp.in/careers",
                 dry_run=True,
             )
         self.assertTrue(ok)

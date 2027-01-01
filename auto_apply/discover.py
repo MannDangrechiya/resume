@@ -483,7 +483,13 @@ def record_provider_telemetry(
         duration_sec=duration_sec,
         run_id=run_id,
         source=stats.provider,
-        outcome=getattr(stats, "outcome", "") or "",
+        outcome=getattr(stats, "outcome", "") or (
+            "ERROR" if (stats.errors and stats.listings_retrieved == 0) else (
+                "PARTIAL" if (stats.errors and stats.listings_retrieved > 0) else (
+                    "EMPTY" if stats.listings_retrieved == 0 else "SUCCESS"
+                )
+            )
+        ),
         error_category=getattr(stats, "error_category", "") or "",
         retryable=bool(getattr(stats, "retryable", False)),
         raw_fetched=int(getattr(stats, "raw_fetched", 0) or stats.listings_retrieved),
@@ -923,6 +929,8 @@ def ingest_vacancies(
             published_at=vac.published_at,
             salary_text=getattr(vac, "salary_text", ""),
             employment_type=getattr(vac, "employment_type", ""),
+            email_source_url=vac.listing_url if vac.hr_email else "",
+            email_evidence=vac.source_evidence if vac.hr_email else "",
             duplicate_of_id=dup_id,
         )
         dedup.register(job_id, vac)
@@ -932,6 +940,58 @@ def ingest_vacancies(
             summary["updated"] += 1
 
     return summary
+
+
+def _persist_career_site_backoff(
+    db_path: Path,
+    site_outcomes: list[dict],
+    career_site_meta: dict[str, dict],
+) -> None:
+    """Persist per-company health & bounded exponential backoff with jitter after career-page scans."""
+    import random
+    from datetime import datetime, timedelta
+    from db import IST, upsert_company
+
+    now_ist = datetime.now(IST)
+    now_str = now_ist.strftime("%Y-%m-%dT%H:%M:%S%z")
+    for item in site_outcomes:
+        dom = str(item.get("company_domain") or "").strip().lower().removeprefix("www.")
+        if not dom:
+            continue
+        meta = career_site_meta.get(dom, {})
+        prev_retries = int(meta.get("retry_count") or 0)
+        if item.get("ok"):
+            next_retry = (now_ist + timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%S%z")
+            upsert_company(
+                db_path,
+                company_domain=dom,
+                last_success_at=now_str,
+                last_error="",
+                last_error_category="",
+                retry_count=0,
+                next_retry_at=next_retry,
+            )
+            continue
+
+        cat = str(item.get("error_category") or "UNKNOWN_ERROR")
+        err_msg = str(item.get("error") or cat)[:300]
+        new_retries = prev_retries + 1
+        jitter_min = random.randint(5, 45)
+        if cat in ("HTTP_403_BLOCKED", "HTTP_406_BLOCKED", "HTTP_429_RATE_LIMITED", "CAPTCHA_OR_BOT_BLOCKED"):
+            hours = min(336, 48 * (2 ** min(prev_retries, 3)))
+        elif cat in ("HTTP_404_NOT_FOUND", "HTTP_410_GONE", "NON_HTML_RESPONSE", "INVALID_URL"):
+            hours = min(720, 168 * (2 ** min(prev_retries, 2)))
+        else:
+            hours = min(168, 6 * (2 ** min(prev_retries, 4)))
+        next_retry = (now_ist + timedelta(hours=hours, minutes=jitter_min)).strftime("%Y-%m-%dT%H:%M:%S%z")
+        upsert_company(
+            db_path,
+            company_domain=dom,
+            last_error=err_msg,
+            last_error_category=cat,
+            retry_count=new_retries,
+            next_retry_at=next_retry,
+        )
 
 
 def run_verified_discovery(
@@ -964,15 +1024,21 @@ def run_verified_discovery(
     init_db(settings.db_path)
 
     # Pull previously registered ATS boards & bounded career sites from companies table if none passed
+    career_site_meta: dict[str, dict] = {}
     if all(x is None for x in (greenhouse_boards, lever_boards, ashby_boards, smartrecruiters_boards, keka_boards, career_sites)):
         greenhouse_boards, lever_boards, ashby_boards, smartrecruiters_boards, keka_boards, career_sites = [], [], [], [], [], []
+        from datetime import datetime
         from config import EXCLUDED_COMPANIES
+        from db import IST
 
+        now_ist_str = datetime.now(IST).strftime("%Y-%m-%dT%H:%M:%S%z")
         with get_conn(settings.db_path) as conn:
             rows = conn.execute(
                 """
                 SELECT * FROM companies
                 ORDER BY
+                    COALESCE(last_checked_at, '') ASC,
+                    COALESCE(retry_count, 0) ASC,
                     CASE
                         WHEN LOWER(COALESCE(city, '') || ' ' || COALESCE(location, '') || ' ' || COALESCE(name, ''))
                              LIKE '%ahmedabad%'
@@ -984,9 +1050,6 @@ def run_verified_discovery(
                              LIKE '%gujarat%'
                         THEN 0 ELSE 1
                     END ASC,
-                    COALESCE(is_mnc, 0) ASC,
-                    CASE WHEN verification_status = 'VERIFIED' THEN 0 ELSE 1 END ASC,
-                    COALESCE(last_checked_at, '') ASC,
                     id ASC
                 """
             ).fetchall()
@@ -997,10 +1060,12 @@ def run_verified_discovery(
             entry = {
                 "slug": str(r["ats_slug"] or ""),
                 "company": str(r["name"] or ""),
+                "company_domain": str(r["company_domain"] or ""),
                 "official_url": str(r["official_url"] or ""),
                 "career_url": str(r["career_url"] or ""),
                 "company_size": str(r["company_size"] or "UNKNOWN"),
                 "is_mnc": bool(r["is_mnc"]),
+                "retry_count": int(r["retry_count"] or 0),
             }
             p = str(r["ats_provider"] or "").lower()
             if p == "greenhouse" and entry["slug"]:
@@ -1014,8 +1079,14 @@ def run_verified_discovery(
             elif p == "keka" and entry["slug"]:
                 keka_boards.append(entry)
             elif include_career_pages and p not in ("workday", "oracle") and entry["career_url"]:
+                next_retry = str(r["next_retry_at"] or "").strip()
+                if next_retry and next_retry > now_ist_str:
+                    continue
                 if len(career_sites) < max_career_sites:
                     career_sites.append(entry)
+                    dom_key = str(r["company_domain"] or "").strip().lower().removeprefix("www.")
+                    if dom_key:
+                        career_site_meta[dom_key] = entry
 
     providers = []
     if greenhouse_boards:
@@ -1082,6 +1153,8 @@ def run_verified_discovery(
             summary=p_summary,
             duration_sec=p_elapsed,
         )
+        if s.provider == "official_career_page" and getattr(s, "site_outcomes", None):
+            _persist_career_site_backoff(settings.db_path, s.site_outcomes, career_site_meta)
     summary = total_summary
     return {
         "summary": summary,

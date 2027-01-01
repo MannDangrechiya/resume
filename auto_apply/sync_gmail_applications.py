@@ -329,6 +329,71 @@ def sync_gmail_events(
     return summary
 
 
+def sync_legacy_gmail_applied_leads(
+    settings,
+    *,
+    found: list[dict[str, str]],
+    apply_changes: bool = False,
+) -> int:
+    """Record legacy Gmail-detected application leads without fabricating applied_at or confirmed provenance."""
+    if not apply_changes or not found:
+        return 0
+    from db import init_db, record_application_event
+
+    init_db(settings.db_path)
+    with get_conn(settings.db_path) as conn:
+        existing_applied_norm = {
+            _norm_company(r["company"])
+            for r in conn.execute(
+                "SELECT company FROM jobs WHERE status IN ('APPLIED_EMAIL', 'APPLIED_FORM', 'REPLIED', 'INTERVIEW') AND company != ''"
+            ).fetchall()
+        }
+
+    inserted = 0
+    for item in found:
+        if item.get("kind") != "APPLIED":
+            continue
+        company = str(item.get("company") or "")
+        norm = _norm_company(company)
+        if norm and norm in existing_applied_norm:
+            continue
+        url = str(item.get("url") or "")
+        platform = str(item.get("platform") or "")
+        subject = str(item.get("subject") or "")
+        role = str(item.get("role") or "Mobile / Flutter Developer")
+        is_new = insert_job_if_new(
+            settings.db_path,
+            url=url,
+            company=company,
+            role=role,
+            source=f"gmail_sync_{platform}",
+        )
+        if is_new:
+            with get_conn(settings.db_path) as conn:
+                row = conn.execute("SELECT id FROM jobs WHERE url = ?", (url,)).fetchone()
+            if row:
+                jid = int(row["id"])
+                update_job(
+                    settings.db_path,
+                    jid,
+                    status="APPLIED_FORM",
+                    qa_notes=f"[LEGACY_UNVERIFIED] Auto-synced from Gmail ({platform}): {subject[:100]}",
+                )
+                record_application_event(
+                    settings.db_path,
+                    job_id=jid,
+                    event_type="LEGACY_STATUS_UNVERIFIED",
+                    channel="FORM",
+                    target=url,
+                    applied_at=None,
+                    evidence=f"gmail_sync_legacy:{platform}",
+                )
+            if norm:
+                existing_applied_norm.add(norm)
+            inserted += 1
+    return inserted
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
         description="Read-only Gmail IMAP sync for job application confirmations across all platforms."
@@ -418,44 +483,10 @@ def main(argv: list[str] | None = None) -> None:
         print(f"  [{item['kind']:9s}] {item['platform']:12s} | {item['company'] or '(unknown)':28s} | {item['subject'][:65]}")
 
     if not args.apply:
-        print("\nDry-run complete. Re-run with --apply to save new APPLIED entries into state.db and refresh dashboard.html.")
+        print("\nDry-run complete. Re-run with --apply to save new legacy-unverified APPLIED entries into state.db and refresh dashboard.html.")
         return
 
-    with get_conn(settings.db_path) as conn:
-        existing_applied_norm = {
-            _norm_company(r["company"])
-            for r in conn.execute(
-                "SELECT company FROM jobs WHERE status IN ('APPLIED_EMAIL', 'APPLIED_FORM') AND company != ''"
-            ).fetchall()
-        }
-
-    inserted = 0
-    for item in found:
-        if item["kind"] != "APPLIED":
-            continue
-        norm = _norm_company(item["company"])
-        if norm and norm in existing_applied_norm:
-            continue
-        is_new = insert_job_if_new(
-            settings.db_path,
-            url=item["url"],
-            company=item["company"],
-            role=item["role"] or "Mobile / Flutter Developer",
-            source=f"gmail_sync_{item['platform']}",
-        )
-        if is_new:
-            with get_conn(settings.db_path) as conn:
-                row = conn.execute("SELECT id FROM jobs WHERE url = ?", (item["url"],)).fetchone()
-            if row:
-                update_job(
-                    settings.db_path,
-                    int(row["id"]),
-                    status="APPLIED_FORM",
-                    qa_notes=f"Auto-synced from Gmail ({item['platform']}): {item['subject'][:100]}",
-                )
-            if norm:
-                existing_applied_norm.add(norm)
-            inserted += 1
+    inserted = sync_legacy_gmail_applied_leads(settings, found=found, apply_changes=True)
 
     dashboard_path = settings.exports_dir / "dashboard.html"
     generate_dashboard(settings.db_path, dashboard_path, settings.proofs_dir)

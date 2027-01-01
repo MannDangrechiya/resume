@@ -33,7 +33,9 @@ class NaukriProvider(BaseDiscoveryProvider):
 
     name = "naukri"
     _BASE_URL = "https://www.naukri.com"
-    _ANTIBOT_MARKERS = ("captcha", "access denied", "cloudflare", "verify you are human", "robot check")
+    _ANTIBOT_MARKERS = ("captcha", "access denied", "cloudflare", "verify you are human", "robot check", "cf-turnstile", "g-recaptcha")
+    _SPA_SHELL_MARKERS = ('id="root"', "id='root'", 'id="app"', "id='app'", "__initial_state__", "static.naukimg.com", "naukri-srp")
+    _GENUINE_EMPTY_MARKERS = ("no jobs found", "0 jobs found", "no matching jobs", "didn't match any jobs", "did not match any jobs")
 
     def __init__(
         self,
@@ -61,10 +63,27 @@ class NaukriProvider(BaseDiscoveryProvider):
 
     @classmethod
     def _is_antibot_response(cls, status_code: int, body: str) -> bool:
-        if status_code in (403, 429):
+        if status_code in (403, 406, 429):
             return True
         low = (body or "").lower()
         return any(marker in low for marker in cls._ANTIBOT_MARKERS) and "jobdetails" not in low and "jobposting" not in low
+
+    @classmethod
+    def _is_spa_shell(cls, html: str) -> bool:
+        low = (html or "").lower()
+        if not low:
+            return True
+        if any(m in low for m in cls._GENUINE_EMPTY_MARKERS):
+            return False
+        has_cards = any(tok in low for tok in ("jobtuple", "srp-jobtuple-wrapper", '"jobposting"', '"jobdetails"'))
+        if has_cards:
+            return False
+        return any(m in low for m in cls._SPA_SHELL_MARKERS) or "<script" in low
+
+    @classmethod
+    def _is_genuine_empty(cls, html: str) -> bool:
+        low = (html or "").lower()
+        return any(m in low for m in cls._GENUINE_EMPTY_MARKERS)
 
     @staticmethod
     def parse_response(data: dict[str, Any], *, search_location: str = "") -> list[DiscoveredVacancy]:
@@ -301,15 +320,57 @@ class NaukriProvider(BaseDiscoveryProvider):
                             )
                             continue
                         ctype = resp.headers.get("content-type", "").lower()
-                        if "application/json" in ctype or resp.text.lstrip().startswith("{"):
+                        is_json = "application/json" in ctype or resp.text.lstrip().startswith("{")
+                        if is_json:
                             parsed = self.parse_response(resp.json(), search_location=loc)
+                            q_outcome = "SUCCESS" if parsed else "EMPTY"
+                            q_err_cat = ""
                         else:
-                            parsed = self.parse_html(resp.text, search_location=loc)
-                            if not parsed and client is None:
+                            html_body = resp.text or ""
+                            parsed = self.parse_html(html_body, search_location=loc)
+                            if not parsed and client is None and not self._is_genuine_empty(html_body):
                                 logger.info("NaukriProvider: static HTML had 0 cards on %s; trying Playwright JS render", url)
                                 rendered_html = self._fetch_html_playwright(url)
-                                if rendered_html and not self._is_antibot_response(200, rendered_html):
+                                if rendered_html:
+                                    if self._is_antibot_response(200, rendered_html):
+                                        stats.errors.append("Playwright anti-bot/CAPTCHA response")
+                                        stats.outcome = "BLOCKED"
+                                        stats.error_category = "CAPTCHA_OR_BOT_BLOCKED"
+                                        stats.retryable = False
+                                        stats.query_records.append(
+                                            {
+                                                "query_id": f"naukri_{stats.companies_scanned}",
+                                                "role_term": role,
+                                                "location_term": loc,
+                                                "endpoint_url": url,
+                                                "pages_requested": 1,
+                                                "pages_fetched": 1,
+                                                "outcome": "BLOCKED",
+                                                "error_category": "CAPTCHA_OR_BOT_BLOCKED",
+                                                "retryable": False,
+                                            }
+                                        )
+                                        return [], stats
+                                    html_body = rendered_html
                                     parsed = self.parse_html(rendered_html, search_location=loc)
+                            if parsed:
+                                q_outcome = "SUCCESS"
+                                q_err_cat = ""
+                            elif self._is_genuine_empty(html_body):
+                                q_outcome = "EMPTY"
+                                q_err_cat = ""
+                            elif self._is_spa_shell(html_body):
+                                q_outcome = "ERROR"
+                                q_err_cat = "SPA_SHELL_UNSUPPORTED"
+                                stats.errors.append(f"{url}: HTTP 200 SPA shell with no extractable job data")
+                                stats.error_category = "SPA_SHELL_UNSUPPORTED"
+                                stats.retryable = False
+                            else:
+                                q_outcome = "ERROR"
+                                q_err_cat = "PARSER_OR_SELECTOR_MISMATCH"
+                                stats.errors.append(f"{url}: No matching cards or empty-state marker")
+                                stats.error_category = "PARSER_OR_SELECTOR_MISMATCH"
+                                stats.retryable = False
                         stats.raw_fetched += len(parsed)
                         stats.parsed_count += len(parsed)
                         for vac in parsed:
@@ -325,12 +386,18 @@ class NaukriProvider(BaseDiscoveryProvider):
                                 "endpoint_url": url,
                                 "pages_requested": 1,
                                 "pages_fetched": 1,
-                                "outcome": "SUCCESS" if parsed else "EMPTY",
+                                "outcome": q_outcome,
+                                "error_category": q_err_cat,
+                                "retryable": False if q_err_cat else False,
                                 "raw_listings": len(parsed),
                                 "parsed_listings": len(parsed),
                             }
                         )
-                        stats.last_success_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                        if q_outcome == "SUCCESS":
+                            stats.last_success_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                        if q_err_cat == "SPA_SHELL_UNSUPPORTED":
+                            stats.outcome = "ERROR"
+                            return vacancies, stats
                     except Exception as exc:
                         stats.errors.append(f"{url}: {exc}")
                         stats.error_category = stats.error_category or type(exc).__name__
@@ -340,7 +407,7 @@ class NaukriProvider(BaseDiscoveryProvider):
                 http.close()
         if not stats.outcome:
             if stats.errors and not vacancies:
-                stats.outcome = "FAILED"
+                stats.outcome = "ERROR"
             elif stats.errors and vacancies:
                 stats.outcome = "PARTIAL"
             elif vacancies:

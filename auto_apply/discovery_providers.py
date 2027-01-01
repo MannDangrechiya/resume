@@ -95,6 +95,47 @@ class ProviderStats:
     prefiltered_count: int = 0
     blocklist_matches: int = 0
     query_records: list[dict[str, Any]] = field(default_factory=list)
+    site_outcomes: list[dict[str, Any]] = field(default_factory=list)
+    stopped_early: bool = False
+
+
+_BLOCKING_BODY_MARKERS = ("captcha", "verify you are human", "cloudflare", "access denied", "cf-turnstile", "g-recaptcha")
+
+
+def classify_fetch_error(
+    *,
+    status_code: int = 0,
+    exc: Exception | None = None,
+    body: str = "",
+) -> tuple[str, bool]:
+    """Classify an HTTP status or exception into (error_category, retryable)."""
+    if status_code in (403, 406):
+        return f"HTTP_{status_code}_BLOCKED", False
+    if status_code == 429:
+        return "HTTP_429_RATE_LIMITED", False
+    if status_code in (404, 410):
+        return f"HTTP_{status_code}_NOT_FOUND", False
+    if 500 <= status_code < 600:
+        return f"HTTP_{status_code}_SERVER_ERROR", True
+    if status_code and status_code != 200:
+        return f"HTTP_{status_code}", False
+    low_body = (body or "").lower()
+    if any(m in low_body for m in _BLOCKING_BODY_MARKERS):
+        return "CAPTCHA_OR_BOT_BLOCKED", False
+    if exc is not None:
+        msg = str(exc).lower()
+        if isinstance(exc, httpx.TimeoutException) or "timeout" in msg or "timed out" in msg:
+            return "TIMEOUT", True
+        if isinstance(exc, httpx.TooManyRedirects) or "redirect" in msg:
+            return "REDIRECT_ERROR", False
+        if "ssl" in msg or "tls" in msg or "certificate" in msg:
+            return "TLS_ERROR", True
+        if "getaddrinfo" in msg or "name or service" in msg or "nodename" in msg or "dns" in msg:
+            return "DNS_ERROR", True
+        if isinstance(exc, (httpx.ConnectError, httpx.ReadError, httpx.RemoteProtocolError)):
+            return "NETWORK_ERROR", True
+        return f"EXCEPTION_{type(exc).__name__}", True
+    return "UNKNOWN_ERROR", True
 
 
 def _strip_html(raw: str) -> str:
@@ -638,10 +679,17 @@ class OfficialCareerPageProvider(DiscoveryProvider):
         }
     )
 
-    def __init__(self, sites: list[dict[str, str]], timeout: float = 10.0, max_workers: int = 20) -> None:
+    def __init__(
+        self,
+        sites: list[dict[str, str]],
+        timeout: float = 10.0,
+        max_workers: int = 20,
+        stop_on_block_threshold: int = 3,
+    ) -> None:
         self.sites = sites
         self.timeout = timeout
         self.max_workers = max(1, min(20, int(max_workers)))
+        self.stop_on_block_threshold = max(0, int(stop_on_block_threshold))
 
     @classmethod
     def _extract_hr_email(cls, soup: BeautifulSoup, raw_html: str) -> str:
@@ -786,35 +834,8 @@ class OfficialCareerPageProvider(DiscoveryProvider):
                 )
             )
 
-        if not out and hr_email and re.match(r"^(?:career|careers|hr|jobs|talent|hiring|recruit|recruitment)@", hr_email, re.I):
-            page_text = _strip_html(html)
-            if re.search(r"\b(flutter|mobile\s+app|android|react\s+native)\b", page_text, re.I):
-                logger.info(
-                    "OfficialCareerPageProvider: emitting direct HR-email lead on %s (hr_email=%s)",
-                    career_url,
-                    hr_email,
-                )
-                out.append(
-                    DiscoveredVacancy(
-                        company=comp_name,
-                        title="Flutter / Mobile App Developer",
-                        source="official_career_page",
-                        listing_url=career_url,
-                        application_url=career_url,
-                        official_company_url=official_url or career_url,
-                        career_page_url=career_url,
-                        company_domain=dom,
-                        company_size=company_size,
-                        is_mnc=is_mnc,
-                        hr_email=hr_email,
-                        description=page_text[:1200],
-                        is_open=True,
-                        source_evidence=f"career_page_hr_email:{career_url}",
-                    )
-                )
-
         if not out:
-            logger.info("No jobs found on official career page %s (hr_email=%s)", career_url, hr_email or "none")
+            logger.info("No specific jobs found on official career page %s (hr_email=%s)", career_url, hr_email or "none")
         return out
 
     def discover(self, client: httpx.Client | None = None) -> tuple[list[DiscoveredVacancy], ProviderStats]:
@@ -826,52 +847,170 @@ class OfficialCareerPageProvider(DiscoveryProvider):
             s for s in self.sites
             if (s.get("career_url") or s.get("official_url") or "").strip().startswith(("http://", "https://"))
         ]
-        valid_sites.sort(
-            key=lambda s: (
-                0
-                if any(
-                    tok in f"{s.get('city', '')} {s.get('location', '')} {s.get('company', '')}".lower()
-                    for tok in ("ahmedabad", "amdavad", "gandhinagar", "gift", "gujarat")
-                )
-                else 1,
-                1 if bool(s.get("is_mnc", False)) else 0,
-            )
-        )
+        if not valid_sites:
+            stats.outcome = "SKIPPED"
+            if owns_client:
+                http.close()
+            return [], stats
 
-        def _scan_site(site: dict[str, str]) -> tuple[str, list[DiscoveredVacancy], str]:
+        def _scan_site(site: dict[str, str]) -> dict[str, Any]:
             career_url = (site.get("career_url") or site.get("official_url") or "").strip()
+            domain = (site.get("company_domain") or urllib.parse.urlparse(career_url).netloc).lower().removeprefix("www.")
             try:
-                resp = fetch_with_retry(http, career_url)
-                if resp.status_code != 200 or "text/html" not in resp.headers.get("content-type", ""):
-                    return career_url, [], f"{career_url}: HTTP {resp.status_code}"
-                parsed = self.parse_html(
-                    resp.text,
-                    career_url=str(resp.url),
-                    company=site.get("company", ""),
-                    official_url=site.get("official_url", ""),
-                    company_size=site.get("company_size", "UNKNOWN"),
-                    is_mnc=bool(site.get("is_mnc", False)),
-                )
-                return career_url, parsed, ""
+                resp = fetch_with_retry(http, career_url, max_retries=0)
+                if resp.status_code != 200:
+                    cat, retryable = classify_fetch_error(status_code=resp.status_code, body=resp.text)
+                    return {
+                        "company_domain": domain,
+                        "career_url": career_url,
+                        "ok": False,
+                        "vacancies": [],
+                        "error": f"{career_url}: HTTP {resp.status_code}",
+                        "error_category": cat,
+                        "retryable": retryable,
+                        "status_code": resp.status_code,
+                        "blocked": resp.status_code in (403, 406, 429) or cat == "CAPTCHA_OR_BOT_BLOCKED",
+                    }
+                ctype = resp.headers.get("content-type", "").lower()
+                if "text/html" not in ctype and "application/xhtml" not in ctype:
+                    return {
+                        "company_domain": domain,
+                        "career_url": career_url,
+                        "ok": False,
+                        "vacancies": [],
+                        "error": f"{career_url}: Non-HTML content-type ({ctype or 'unknown'})",
+                        "error_category": "NON_HTML_RESPONSE",
+                        "retryable": False,
+                        "status_code": resp.status_code,
+                        "blocked": False,
+                    }
+                cat_body, _ = classify_fetch_error(status_code=0, body=resp.text)
+                if cat_body == "CAPTCHA_OR_BOT_BLOCKED":
+                    return {
+                        "company_domain": domain,
+                        "career_url": career_url,
+                        "ok": False,
+                        "vacancies": [],
+                        "error": f"{career_url}: CAPTCHA/bot block page",
+                        "error_category": "CAPTCHA_OR_BOT_BLOCKED",
+                        "retryable": False,
+                        "status_code": resp.status_code,
+                        "blocked": True,
+                    }
+                try:
+                    parsed = self.parse_html(
+                        resp.text,
+                        career_url=str(resp.url),
+                        company=site.get("company", ""),
+                        official_url=site.get("official_url", ""),
+                        company_size=site.get("company_size", "UNKNOWN"),
+                        is_mnc=bool(site.get("is_mnc", False)),
+                    )
+                except Exception as parse_exc:
+                    return {
+                        "company_domain": domain,
+                        "career_url": career_url,
+                        "ok": False,
+                        "vacancies": [],
+                        "error": f"{career_url}: parse error: {parse_exc}",
+                        "error_category": "PARSE_ERROR",
+                        "retryable": False,
+                        "status_code": resp.status_code,
+                        "blocked": False,
+                    }
+                return {
+                    "company_domain": domain,
+                    "career_url": career_url,
+                    "ok": True,
+                    "vacancies": parsed,
+                    "error": "",
+                    "error_category": "",
+                    "retryable": False,
+                    "status_code": resp.status_code,
+                    "blocked": False,
+                }
             except Exception as exc:
-                return career_url, [], f"{career_url}: {exc}"
+                cat, retryable = classify_fetch_error(exc=exc)
+                return {
+                    "company_domain": domain,
+                    "career_url": career_url,
+                    "ok": False,
+                    "vacancies": [],
+                    "error": f"{career_url}: {exc}",
+                    "error_category": cat,
+                    "retryable": retryable,
+                    "status_code": 0,
+                    "blocked": False,
+                }
 
+        results: list[dict[str, Any]] = []
+        blocked_count = 0
         try:
             if client is None and self.max_workers > 1 and len(valid_sites) > 1:
                 workers = min(self.max_workers, len(valid_sites))
+                idx = 0
                 with ThreadPoolExecutor(max_workers=workers) as pool:
-                    results = list(pool.map(_scan_site, valid_sites))
+                    while idx < len(valid_sites):
+                        if self.stop_on_block_threshold > 0 and blocked_count >= self.stop_on_block_threshold:
+                            stats.stopped_early = True
+                            break
+                        wave = valid_sites[idx : idx + workers]
+                        idx += len(wave)
+                        futs = [pool.submit(_scan_site, s) for s in wave]
+                        for fut in futs:
+                            res = fut.result()
+                            results.append(res)
+                            if res.get("blocked"):
+                                blocked_count += 1
             else:
-                results = [_scan_site(s) for s in valid_sites]
+                for s in valid_sites:
+                    if self.stop_on_block_threshold > 0 and blocked_count >= self.stop_on_block_threshold:
+                        stats.stopped_early = True
+                        break
+                    res = _scan_site(s)
+                    results.append(res)
+                    if res.get("blocked"):
+                        blocked_count += 1
 
-            for _career_url, parsed, err in results:
+            err_cats: dict[str, int] = {}
+            for res in results:
                 stats.companies_scanned += 1
-                if err:
-                    stats.errors.append(err)
+                stats.site_outcomes.append(
+                    {
+                        "company_domain": res["company_domain"],
+                        "career_url": res["career_url"],
+                        "ok": res["ok"],
+                        "listings": len(res["vacancies"]),
+                        "error": res["error"],
+                        "error_category": res["error_category"],
+                        "retryable": res["retryable"],
+                        "status_code": res["status_code"],
+                    }
+                )
+                if res["error"]:
+                    stats.errors.append(res["error"])
+                    cat = res["error_category"] or "UNKNOWN_ERROR"
+                    err_cats[cat] = err_cats.get(cat, 0) + 1
                     continue
-                vacancies.extend(parsed)
-                stats.listings_retrieved += len(parsed)
+                v_list = res["vacancies"]
+                vacancies.extend(v_list)
+                stats.listings_retrieved += len(v_list)
+                stats.raw_fetched += len(v_list)
+                stats.parsed_count += len(v_list)
                 stats.last_success_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+            if err_cats:
+                stats.error_category = max(err_cats.items(), key=lambda kv: kv[1])[0]
+            if vacancies and not stats.errors:
+                stats.outcome = "SUCCESS"
+            elif vacancies and stats.errors:
+                stats.outcome = "PARTIAL"
+            elif not vacancies and not stats.errors:
+                stats.outcome = "EMPTY"
+            elif blocked_count > 0 and (stats.stopped_early or blocked_count >= len(stats.errors)):
+                stats.outcome = "BLOCKED"
+            else:
+                stats.outcome = "ERROR"
         finally:
             if owns_client:
                 http.close()

@@ -192,7 +192,15 @@ class QAAgent:
                 errors.append(f"Placeholder detected matching pattern: {pat.pattern}")
         return errors
 
-    def _check_hr_email(self, hr_email: str, url: str = "") -> tuple[list[str], bool, int | None]:
+    def _check_hr_email(
+        self,
+        hr_email: str,
+        url: str = "",
+        *,
+        email_evidence: str = "",
+        email_source_url: str = "",
+        manual_verified: bool = False,
+    ) -> tuple[list[str], bool, int | None]:
         if not hr_email:
             return [], False, None
         if is_blacklisted_bounce_email(hr_email, self.settings.db_path):
@@ -204,11 +212,12 @@ class QAAgent:
         has_direct_form = url.strip().startswith(("http://", "https://")) and is_non_application_url(url) is None
         res = verify_email(
             hr_email,
-            source_url=url or "",
-            evidence="direct_form_page" if has_direct_form else ("curated_verified" if not url else ""),
+            source_url=email_source_url or url or "",
+            evidence=email_evidence,
             db_path=self.settings.db_path,
             check_mx=True,
             use_cache=True,
+            manual_verified=manual_verified,
         )
         if is_placeholder_or_generic_email(hr_email):
             is_generic_cls = res.classification == CLASS_PUBLISHED_GENERIC
@@ -290,6 +299,9 @@ EMAIL BODY:
         job_location: str = "",
         ats_provider: str = "",
         ats_job_id: str = "",
+        email_evidence: str = "",
+        email_source_url: str = "",
+        manual_verified: bool = False,
     ) -> QAResult:
         errors: list[str] = []
         route_manual_review = False
@@ -324,7 +336,13 @@ EMAIL BODY:
                 route_manual_review = True
 
         # 3. HR email & URL validation
-        email_errs, email_manual, email_score = self._check_hr_email(hr_email, url=url)
+        email_errs, email_manual, email_score = self._check_hr_email(
+            hr_email,
+            url=url,
+            email_evidence=email_evidence,
+            email_source_url=email_source_url,
+            manual_verified=manual_verified,
+        )
         errors.extend(email_errs)
         if email_manual:
             route_manual_review = True

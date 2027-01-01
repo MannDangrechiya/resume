@@ -102,6 +102,7 @@ def send_cold_email(
     evidence: str = "",
     check_mx: bool = True,
     dry_run: bool = False,
+    manual_verified: bool = False,
 ) -> bool:
     verification = verify_email(
         to_email,
@@ -109,6 +110,7 @@ def send_cold_email(
         evidence=evidence,
         db_path=settings.db_path,
         check_mx=check_mx,
+        manual_verified=manual_verified,
     )
     if verification.classification != CLASS_VERIFIED_RECRUITING or not verification.send_allowed:
         raise RuntimeError(

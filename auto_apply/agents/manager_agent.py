@@ -209,12 +209,21 @@ class ManagerAgent:
                     continue
 
                 eligible_attempted += 1
-                draft = self.tailor.draft(
-                    company=job.company,
-                    role=job.role,
-                    job_url=target_url,
-                    job_snippet=job.jd_text,
-                )
+                try:
+                    draft = self.tailor.draft(
+                        company=job.company,
+                        role=job.role,
+                        job_url=target_url,
+                        job_snippet=job.jd_text,
+                        job_id=job.id,
+                    )
+                except TypeError:
+                    draft = self.tailor.draft(
+                        company=job.company,
+                        role=job.role,
+                        job_url=target_url,
+                        job_snippet=job.jd_text,
+                    )
                 if not draft.should_apply or draft.match_score < 5:
                     update_job(
                         self.settings.db_path,
@@ -239,6 +248,9 @@ class ManagerAgent:
                     job_location=job.job_location,
                     ats_provider=job.ats_provider,
                     ats_job_id=job.ats_job_id,
+                    email_evidence=job.email_evidence,
+                    email_source_url=job.email_source_url,
+                    manual_verified=(job.email_confidence == "MANUAL_VERIFIED"),
                 )
 
                 if not qa_res.approved and qa_res.severity != "HIGH":
@@ -260,6 +272,9 @@ class ManagerAgent:
                         job_location=job.job_location,
                         ats_provider=job.ats_provider,
                         ats_job_id=job.ats_job_id,
+                        email_evidence=job.email_evidence,
+                        email_source_url=job.email_source_url,
+                        manual_verified=(job.email_confidence == "MANUAL_VERIFIED"),
                     )
 
                 if not qa_res.approved:
