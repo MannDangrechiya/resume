@@ -191,10 +191,14 @@ class ManagerAgent:
                     )
                     continue
 
-                # Configurable auto-processing policy gate: defer Tier-3 / unverified remote before Gemini & quota
+                # Configurable auto-processing policy gate. Tier-2 now includes
+                # verified India-remote AND verified worldwide-remote roles.
                 is_eligible_tier = int(job.priority_tier) in self.settings.auto_process_tiers
                 is_eligible_remote = (
-                    self.settings.auto_process_india_remote
+                    (
+                        self.settings.auto_process_india_remote
+                        or getattr(self.settings, "auto_process_worldwide_remote", True)
+                    )
                     and str(job.india_remote_eligible or "").upper() == "YES"
                     and int(job.priority_tier) in (1, 2)
                 )

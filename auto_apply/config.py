@@ -36,6 +36,7 @@ DISCOVERY_CONFIG: dict[str, object] = {
     "primary_location": "Ahmedabad, Gujarat, India",
     "nearby_radius_km": 50,
     "include_india_remote": True,
+    "include_worldwide_remote": True,
     "experience_level": "0-1_years",
     "company_scope": "all",
     "prioritize_mncs": True,
@@ -46,8 +47,9 @@ DISCOVERY_CONFIG: dict[str, object] = {
 }
 
 AUTO_PROCESS_POLICY: dict[str, object] = {
-    "allowed_tiers": (1,),
+    "allowed_tiers": (1, 2),
     "allow_verified_india_remote": True,
+    "allow_verified_worldwide_remote": True,
 }
 
 MATCH_WEIGHTS: dict[str, int] = {
@@ -123,8 +125,9 @@ class Settings:
     portfolio_url: str
     notice_period: str
     experience_years: str
-    auto_process_tiers: tuple[int, ...] = (1,)
+    auto_process_tiers: tuple[int, ...] = (1, 2)
     auto_process_india_remote: bool = True
+    auto_process_worldwide_remote: bool = True
 
 
 def get_settings() -> Settings:
@@ -159,19 +162,23 @@ def get_settings() -> Settings:
                 "Flutter Developer",
                 "Junior Flutter Developer",
                 "Flutter Intern",
-                "Dart Developer",
+                "Mobile App Intern",
+                "Android Developer",
+                "Junior Android Developer",
                 "Mobile App Developer",
                 "Cross-platform Developer",
                 "Cross-Platform Mobile Developer",
-                "Android Developer",
+                "Dart Developer",
                 "Mobile UI Firebase Developer",
+                "Junior Python Developer",
+                "Junior Full-Stack Developer",
             ],
         ),
         target_locations=_parse_csv(
             os.getenv("TARGET_LOCATIONS"),
-            ["Ahmedabad", "Gandhinagar", "Remote India"],
+            ["Ahmedabad", "Gandhinagar", "Remote India", "Remote Worldwide"],
         ),
-        max_daily_applications=int(os.getenv("MAX_DAILY_APPLICATIONS", "100")),
+        max_daily_applications=int(os.getenv("MAX_DAILY_APPLICATIONS", "15")),
         auto_send_emails=bool(explicit_live_opt_in and raw_send),
         auto_submit_forms=bool(explicit_live_opt_in and raw_submit),
         require_explicit_approval=True,
@@ -190,8 +197,9 @@ def get_settings() -> Settings:
         notice_period=os.getenv("NOTICE_PERIOD", "Immediate").strip(),
         experience_years=os.getenv("EXPERIENCE_YEARS", "1").strip(),
         auto_process_tiers=tuple(
-            int(x) for x in _parse_csv(os.getenv("AUTO_PROCESS_TIERS"), ["1"]) if x.isdigit()
+            int(x) for x in _parse_csv(os.getenv("AUTO_PROCESS_TIERS"), ["1", "2"]) if x.isdigit()
         )
-        or (1,),
+        or (1, 2),
         auto_process_india_remote=_parse_bool(os.getenv("AUTO_PROCESS_INDIA_REMOTE"), True),
+        auto_process_worldwide_remote=_parse_bool(os.getenv("AUTO_PROCESS_WORLDWIDE_REMOTE"), True),
     )

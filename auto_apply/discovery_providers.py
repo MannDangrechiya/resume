@@ -1691,7 +1691,23 @@ class ProviderRegistry:
         return all_vacancies, all_stats
 
 
-EXPANSION_PROVIDERS: tuple[str, ...] = ("google_jobs", "naukri", "linkedin_jobs", "remotive", "remoteok")
+EXPANSION_PROVIDERS: tuple[str, ...] = (
+    "google_jobs",
+    "naukri",
+    "linkedin_jobs",
+    "remotive",
+    "remoteok",
+    "weworkremotely",
+    "workingnomads",
+    "jobicy",
+)
+
+
+def _env_bool(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name)
+    if raw is None or raw == "":
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "y", "on")
 
 
 def build_expansion_providers(
@@ -1700,12 +1716,20 @@ def build_expansion_providers(
     include_naukri: bool | None = None,
     include_remotive: bool | None = None,
     include_remoteok: bool | None = None,
+    include_weworkremotely: bool | None = None,
+    include_workingnomads: bool | None = None,
+    include_jobicy: bool | None = None,
     naukri_rate_limit_sec: float = 5.0,
 ) -> list[DiscoveryProvider]:
     """Build configured expansion providers without triggering unconfigured live calls."""
     from google_jobs_provider import GoogleJobsProvider
     from linkedin_jobs_provider import LinkedInJobsProvider
     from naukri_provider import NaukriProvider
+    from remote_worldwide_providers import (
+        JobicyProvider,
+        WeWorkRemotelyProvider,
+        WorkingNomadsProvider,
+    )
     from remoteok_provider import RemoteOKProvider
     from remotive_provider import RemotiveProvider
 
@@ -1739,6 +1763,32 @@ def build_expansion_providers(
     )
     if remoteok_enabled:
         providers.append(RemoteOKProvider())
+
+    # Worldwide-remote feeds: free, no API key. Default ON so fresh worldwide
+    # Flutter/mobile postings are found even before any .env provider keys exist.
+    ww_enabled = (
+        include_weworkremotely
+        if include_weworkremotely is not None
+        else _env_bool("ENABLE_WEWORKREMOTELY_DISCOVERY", True)
+    )
+    if ww_enabled:
+        providers.append(WeWorkRemotelyProvider())
+
+    wn_enabled = (
+        include_workingnomads
+        if include_workingnomads is not None
+        else _env_bool("ENABLE_WORKINGNOMADS_DISCOVERY", True)
+    )
+    if wn_enabled:
+        providers.append(WorkingNomadsProvider())
+
+    jobicy_enabled = (
+        include_jobicy
+        if include_jobicy is not None
+        else _env_bool("ENABLE_JOBICY_DISCOVERY", True)
+    )
+    if jobicy_enabled:
+        providers.append(JobicyProvider())
 
     return providers
 

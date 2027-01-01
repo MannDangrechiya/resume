@@ -773,7 +773,7 @@ def run_max_discovery(
                         verification_evidence=verification.evidence,
                         verification_confidence=verification.confidence,
                         match_score=match.score,
-                        discovery_score=match.score,
+                        discovery_score=(match.rank_score if match.rank_score is not None else match.score),
                         match_category=match.category,
                         match_breakdown_json=match.breakdown_json(),
                         match_explanation=match.explanation_text(),

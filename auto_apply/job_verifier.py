@@ -6,6 +6,7 @@ import re
 import unicodedata
 import urllib.parse
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
@@ -89,6 +90,99 @@ NON_INDIA_REMOTE_RE = re.compile(
     r"must\s*reside\s*in\s*(?:the\s*)?(?:us|uk|eu|canada|germany)|authorized\s*to\s*work\s*in\s*(?:the\s*)?(?:us|uk|canada))\b",
     re.IGNORECASE,
 )
+# Explicit worldwide/anywhere remote eligibility (candidate is India-based and
+# actively targeting worldwide-remote roles). Checked BEFORE the stricter India
+# test but AFTER NON_INDIA_REMOTE_RE so "US only" style restrictions still win.
+WORLDWIDE_REMOTE_RE = re.compile(
+    r"\b(worldwide|anywhere(?:\s+in\s+the\s+world)?|work\s+from\s+anywhere|"
+    r"globally\s+remote|remote\s*-\s*worldwide|world\s+wide|any\s+location|"
+    r"no\s+location\s+restriction|distributed\s+team)\b",
+    re.IGNORECASE,
+)
+GLOBAL_REMOTE_RE = re.compile(r"\b(remote|work\s*from\s*home|wfh|distributed)\b", re.IGNORECASE)
+
+
+def _is_worldwide_remote(location: str, workplace_type: str, description: str) -> bool:
+    """True when a remote role is open worldwide/anywhere (India included)."""
+    loc = location or ""
+    wp = workplace_type or ""
+    blob = f"{loc} {wp} {description[:2000]}"
+    if not (GLOBAL_REMOTE_RE.search(f"{loc} {wp}") or WORLDWIDE_REMOTE_RE.search(blob)):
+        return False
+    return bool(WORLDWIDE_REMOTE_RE.search(blob))
+
+
+def rank_score_for(score: int, published_at: str = "", *, now: datetime | None = None) -> int:
+    """Bounded ranking score: match score plus a small freshness bonus.
+
+    Keeps ``score`` (match quality, /100) untouched for category thresholds
+    while letting the dashboard/pending queue surface fresh (<48h) postings
+    first. Bonus: <=48h +10, <=7d +5, <=30d +2, unknown/older +0. Clamped 0-100
+    after clamping the base score into 0..90 so the bonus never overflows.
+    """
+    try:
+        base = int(score)
+    except (TypeError, ValueError):
+        base = 0
+    base = max(0, min(90, base))
+    if not published_at:
+        return base
+    pub = parse_published_at(published_at)
+    if pub is None:
+        return base
+    ref = now or datetime.now(timezone.utc)
+    if pub.tzinfo is None:
+        pub = pub.replace(tzinfo=timezone.utc)
+    age_days = (ref - pub).total_seconds() / 86400.0
+    if age_days < 0:
+        age_days = 0.0
+    if age_days <= 2:
+        bonus = 10
+    elif age_days <= 7:
+        bonus = 5
+    elif age_days <= 30:
+        bonus = 2
+    else:
+        bonus = 0
+    return max(0, min(100, base + bonus))
+
+
+def parse_published_at(value: str) -> datetime | None:
+    """Best-effort parse of provider ``published_at``/``posted_at`` strings."""
+    raw = (value or "").strip()
+    if not raw:
+        return None
+    # Relative strings from job boards, e.g. "2 days ago", "3h ago", "30d ago"
+    m = re.search(r"(\d+)\s*(d|day|days)\s*ago", raw, re.IGNORECASE)
+    if m:
+        try:
+            return datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0) - _timedelta(days=int(m.group(1)))
+        except Exception:
+            return None
+    m = re.search(r"(\d+)\s*h(?:our|ours|rs?)?\s*ago", raw, re.IGNORECASE)
+    if m:
+        try:
+            return datetime.now(timezone.utc) - _timedelta(hours=int(m.group(1)))
+        except Exception:
+            return None
+    for fmt in ("%Y-%m-%dT%H:%M:%S%z", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(raw[: len(fmt) + 6] if "%z" in fmt else raw, fmt) if "%z" not in fmt else datetime.strptime(raw, fmt)
+        except Exception:
+            continue
+    # ISO-8601 with Z / offset
+    try:
+        norm = raw.replace("Z", "+00:00") if raw.endswith("Z") else raw
+        dt = datetime.fromisoformat(norm)
+        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    except Exception:
+        return None
+
+
+def _timedelta(**kwargs: Any):  # local indirection, avoids a top-level import shuffle
+    from datetime import timedelta
+
+    return timedelta(**kwargs)
 
 JOB_BOARD_HOSTS = (
     "simplyhired.co.in",
@@ -185,11 +279,13 @@ def evaluate_location_eligibility(
     if min_dist is not None and min_dist <= radius_km:
         return True, "NEARBY_AHMEDABAD", ("YES" if REMOTE_RE.search(f"{loc_low} {wp_low}") and INDIA_RE.search(blob) else "UNKNOWN"), min_dist
 
-    # 2. Check remote eligibility strictly (never assume "remote" alone means India-eligible)
+    # 2. Check remote eligibility (never assume "remote" alone means India-eligible)
     is_remote = wp_low == "remote" or bool(REMOTE_RE.search(f"{loc_low} {wp_low}"))
     if is_remote:
         if NON_INDIA_REMOTE_RE.search(blob):
             return False, "NON_ELIGIBLE", "NO", min_dist
+        if _is_worldwide_remote(location, workplace_type, description):
+            return (include_india_remote, "INDIA_REMOTE" if include_india_remote else "NON_ELIGIBLE", "YES", min_dist)
         if INDIA_RE.search(f"{loc_low} {description[:1500]}") or "₹" in description[:1500]:
             return (include_india_remote, "INDIA_REMOTE" if include_india_remote else "NON_ELIGIBLE", "YES", min_dist)
         return False, "UNKNOWN", "UNKNOWN", min_dist
@@ -255,6 +351,8 @@ def classify_location_and_tier(
             city = "Gandhinagar" if re.search(r"\b(gandhinagar|gift\s*city)\b", loc_clean, re.I) else "Ahmedabad"
             return city, 1, final_ir
         if final_ir == "YES" or (loc_class == "INDIA_REMOTE" and loc_ok):
+            if _is_worldwide_remote(loc_clean, wp_clean, description):
+                return "Remote (Worldwide)", 2, "YES"
             return "Remote (India)", 2, "YES"
         if final_ir == "NO" and (wp_clean.lower() == "remote" or REMOTE_RE.search(loc_clean)):
             return "Remote (Non-India)", 3, "NO"
@@ -269,6 +367,8 @@ def classify_location_and_tier(
 
     # 2. Explicit workplace_type / india_remote_eligible when job_location is empty
     if ir_clean == "YES":
+        if _is_worldwide_remote(loc_clean, wp_clean, description):
+            return "Remote (Worldwide)", 2, "YES"
         return "Remote (India)", 2, "YES"
     if ir_clean == "NO" and wp_clean.lower() == "remote":
         return "Remote (Non-India)", 3, "NO"
@@ -480,9 +580,12 @@ class MatchResult:
     positives: list[str] = field(default_factory=list)
     missing: list[str] = field(default_factory=list)
     concerns: list[str] = field(default_factory=list)
+    rank_score: int | None = None  # freshness-adjusted ranking score (match score untouched)
 
     def explanation_text(self) -> str:
         parts = [f"Category={self.category} ({self.score}/100)"]
+        if self.rank_score is not None and self.rank_score != self.score:
+            parts.append(f"Rank={self.rank_score}/100 (freshness-adjusted)")
         if self.positives:
             parts.append("Positives: " + "; ".join(self.positives))
         if self.missing:
@@ -635,6 +738,7 @@ def score_vacancy(
         positives=positives,
         missing=missing,
         concerns=concerns,
+        rank_score=rank_score_for(total, getattr(vacancy, "published_at", "")),
     )
 
 

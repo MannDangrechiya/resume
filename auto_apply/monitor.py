@@ -74,6 +74,68 @@ def collect_metrics(db_path: Path) -> dict[str, Any]:
         )
         email_validation_rate_pct = round((email_allowed / email_jobs) * 100.0, 2) if email_jobs else 0.0
 
+        # Yield + freshness + follow-up surfacing (added in fix-up pass):
+        # - replied/interview counts prove whether applications are working
+        # - fresh (<48h) DISCOVERED jobs are the ones worth approving first
+        # - due follow-up DRAFTs are free replies if approved; never auto-sent
+        replied_count = int(statuses.get("REPLIED", 0))
+        interview_count = int(statuses.get("INTERVIEW", 0))
+        applied_count = sum(
+            statuses.get(s, 0) for s in ("APPLIED_EMAIL", "APPLIED_FORM", "BOUNCED", "REPLIED", "INTERVIEW")
+        )
+        reply_rate_pct = round(((replied_count + interview_count) / applied_count) * 100.0, 2) if applied_count else 0.0
+
+        job_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(jobs)").fetchall()}
+        fresh_pending_count = 0
+        worldwide_pending_count = 0
+        if "published_at" in job_cols:
+            fresh_pending_count = int(
+                conn.execute(
+                    """
+                    SELECT COUNT(*) FROM jobs
+                    WHERE status IN ('DISCOVERED', 'AWAITING_APPROVAL')
+                      AND TRIM(COALESCE(published_at, '')) != ''
+                      AND date(published_at) >= date('now', '-2 days')
+                    """
+                ).fetchone()[0]
+            )
+        if "india_remote_eligible" in job_cols:
+            worldwide_pending_count = int(
+                conn.execute(
+                    """
+                    SELECT COUNT(*) FROM jobs
+                    WHERE status IN ('DISCOVERED', 'AWAITING_APPROVAL')
+                      AND UPPER(TRIM(COALESCE(india_remote_eligible, ''))) = 'YES'
+                    """
+                ).fetchone()[0]
+            )
+
+        tables = {
+            str(r["name"])
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        due_followups_count = 0
+        due_followups: list[dict[str, Any]] = []
+        if "follow_ups" in tables:
+            due_followups_count = int(
+                conn.execute(
+                    """
+                    SELECT COUNT(*) FROM follow_ups
+                    WHERE status IN ('DRAFT', 'PENDING_APPROVAL')
+                      AND due_at <= datetime('now')
+                    """
+                ).fetchone()[0]
+            )
+            for r in conn.execute(
+                """
+                SELECT f.id, f.job_id, f.target, f.due_at, f.status, j.company, j.role
+                FROM follow_ups f LEFT JOIN jobs j ON j.id = f.job_id
+                WHERE f.status IN ('DRAFT', 'PENDING_APPROVAL') AND f.due_at <= datetime('now')
+                ORDER BY f.due_at ASC LIMIT 20
+                """
+            ).fetchall():
+                due_followups.append(dict(r))
+
     error_count = statuses.get("ERROR", 0)
     bounced_count = statuses.get("BOUNCED", 0)
     manual_review_count = statuses.get("MANUAL_REVIEW", 0)
@@ -87,10 +149,28 @@ def collect_metrics(db_path: Path) -> dict[str, Any]:
         alerts.append(f"ALERT: Discovery rate is {discovery_rate_per_min}/min (< 10/min)")
     if dup_company_role > 0 or blank_companies > 0:
         alerts.append(f"ALERT: Duplicate/blank company rows detected (dups={dup_company_role}, blank={blank_companies})")
+    if due_followups_count > 0:
+        alerts.append(
+            f"ALERT: {due_followups_count} follow-up(s) due — approve in dashboard "
+            f"(never auto-sent): {', '.join(str(f.get('company') or 'job') for f in due_followups[:5])}"
+        )
+    if applied_count >= 20 and reply_rate_pct < 5.0:
+        alerts.append(
+            f"ALERT: Reply rate {reply_rate_pct}% on {applied_count} applications (< 5%) — "
+            "stop spraying generic inboxes; approve fresh (<48h) / worldwide-remote approvals first"
+        )
 
     return {
         "total_jobs": total_jobs,
         "statuses": statuses,
+        "applied_count": applied_count,
+        "replied_count": replied_count,
+        "interview_count": interview_count,
+        "reply_rate_pct": reply_rate_pct,
+        "fresh_pending_count": fresh_pending_count,
+        "worldwide_or_india_remote_pending_count": worldwide_pending_count,
+        "due_followups_count": due_followups_count,
+        "due_followups": due_followups,
         "blank_companies": blank_companies,
         "duplicate_company_role_groups": dup_company_role,
         "total_companies": total_companies,
@@ -124,9 +204,11 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(metrics, indent=2))
     else:
         print(
-            f"Jobs={metrics['total_jobs']} | ATS={metrics['ats_populated_companies']}/{metrics['total_companies']} "
-            f"({metrics['ats_coverage_pct']}%) | DiscoveryRate={metrics['discovery_rate_per_min']}/min | "
-            f"Errors={metrics['error_count']} | Bounced={metrics['bounced_count']} | "
+            f"Jobs={metrics['total_jobs']} | Applied={metrics['applied_count']} "
+            f"Replied={metrics['replied_count']} Interviews={metrics['interview_count']} "
+            f"ReplyRate={metrics['reply_rate_pct']}% | Fresh48h={metrics['fresh_pending_count']} "
+            f"RemotePending={metrics['worldwide_or_india_remote_pending_count']} "
+            f"FollowUpsDue={metrics['due_followups_count']} "
             f"Dups={metrics['duplicate_company_role_groups']}"
         )
         for alert in metrics["alerts"]:
