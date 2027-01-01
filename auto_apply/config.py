@@ -45,6 +45,11 @@ DISCOVERY_CONFIG: dict[str, object] = {
     "include_large_companies": True,
 }
 
+AUTO_PROCESS_POLICY: dict[str, object] = {
+    "allowed_tiers": (1,),
+    "allow_verified_india_remote": True,
+}
+
 MATCH_WEIGHTS: dict[str, int] = {
     "flutter_relevance": 30,
     "experience_eligibility": 25,
@@ -118,6 +123,8 @@ class Settings:
     portfolio_url: str
     notice_period: str
     experience_years: str
+    auto_process_tiers: tuple[int, ...] = (1,)
+    auto_process_india_remote: bool = True
 
 
 def get_settings() -> Settings:
@@ -180,4 +187,9 @@ def get_settings() -> Settings:
         ).strip(),
         notice_period=os.getenv("NOTICE_PERIOD", "Immediate").strip(),
         experience_years=os.getenv("EXPERIENCE_YEARS", "1").strip(),
+        auto_process_tiers=tuple(
+            int(x) for x in _parse_csv(os.getenv("AUTO_PROCESS_TIERS"), ["1"]) if x.isdigit()
+        )
+        or (1,),
+        auto_process_india_remote=_parse_bool(os.getenv("AUTO_PROCESS_INDIA_REMOTE"), True),
     )

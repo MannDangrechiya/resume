@@ -87,6 +87,14 @@ class ProviderStats:
     listings_retrieved: int = 0
     errors: list[str] = field(default_factory=list)
     last_success_at: str = ""
+    outcome: str = ""
+    error_category: str = ""
+    retryable: bool = False
+    raw_fetched: int = 0
+    parsed_count: int = 0
+    prefiltered_count: int = 0
+    blocklist_matches: int = 0
+    query_records: list[dict[str, Any]] = field(default_factory=list)
 
 
 def _strip_html(raw: str) -> str:
@@ -778,6 +786,33 @@ class OfficialCareerPageProvider(DiscoveryProvider):
                 )
             )
 
+        if not out and hr_email and re.match(r"^(?:career|careers|hr|jobs|talent|hiring|recruit|recruitment)@", hr_email, re.I):
+            page_text = _strip_html(html)
+            if re.search(r"\b(flutter|mobile\s+app|android|react\s+native)\b", page_text, re.I):
+                logger.info(
+                    "OfficialCareerPageProvider: emitting direct HR-email lead on %s (hr_email=%s)",
+                    career_url,
+                    hr_email,
+                )
+                out.append(
+                    DiscoveredVacancy(
+                        company=comp_name,
+                        title="Flutter / Mobile App Developer",
+                        source="official_career_page",
+                        listing_url=career_url,
+                        application_url=career_url,
+                        official_company_url=official_url or career_url,
+                        career_page_url=career_url,
+                        company_domain=dom,
+                        company_size=company_size,
+                        is_mnc=is_mnc,
+                        hr_email=hr_email,
+                        description=page_text[:1200],
+                        is_open=True,
+                        source_evidence=f"career_page_hr_email:{career_url}",
+                    )
+                )
+
         if not out:
             logger.info("No jobs found on official career page %s (hr_email=%s)", career_url, hr_email or "none")
         return out
@@ -791,6 +826,17 @@ class OfficialCareerPageProvider(DiscoveryProvider):
             s for s in self.sites
             if (s.get("career_url") or s.get("official_url") or "").strip().startswith(("http://", "https://"))
         ]
+        valid_sites.sort(
+            key=lambda s: (
+                0
+                if any(
+                    tok in f"{s.get('city', '')} {s.get('location', '')} {s.get('company', '')}".lower()
+                    for tok in ("ahmedabad", "amdavad", "gandhinagar", "gift", "gujarat")
+                )
+                else 1,
+                1 if bool(s.get("is_mnc", False)) else 0,
+            )
+        )
 
         def _scan_site(site: dict[str, str]) -> tuple[str, list[DiscoveredVacancy], str]:
             career_url = (site.get("career_url") or site.get("official_url") or "").strip()
@@ -853,17 +899,60 @@ class SimplyHiredProvider(DiscoveryProvider):
         queries: list[tuple[str, str]],
         *,
         max_details: int = 150,
+        max_pages: int = 1,
+        max_queries: int | None = None,
         timeout: float = 15.0,
-        delay_seconds: float = 0.2,
+        delay_seconds: float = 0.3,
         skip_urls: set[str] | None = None,
         max_workers: int = 20,
     ) -> None:
-        self.queries = list(queries)
+        self.queries = list(queries[:max_queries]) if max_queries is not None else list(queries)
         self.max_details = max(1, int(max_details))
+        self.max_pages = max(1, int(max_pages))
+        self.max_queries = max_queries
         self.timeout = timeout
-        self.delay_seconds = delay_seconds
+        self.delay_seconds = max(0.0, float(delay_seconds))
         self.skip_urls = {u.strip() for u in (skip_urls or set()) if u}
         self.max_workers = max(1, min(20, int(max_workers)))
+
+    @staticmethod
+    def extract_next_page_url(html: str, *, current_url: str) -> str:
+        """Extract SimplyHired's actual next-page/cursor URL from HTML or __NEXT_DATA__."""
+        soup = BeautifulSoup(html or "", "html.parser")
+        for sel in (
+            "a[aria-label*='Next' i]",
+            "a[data-testid*='next' i]",
+            "a.next-pagination",
+            "a[href*='cursor=']",
+        ):
+            for el in soup.select(sel):
+                href = (el.get("href") or "").strip()
+                if not href or href.startswith(("#", "javascript:")):
+                    continue
+                full = urllib.parse.urljoin(current_url, href)
+                if full != current_url:
+                    return full
+
+        nd = soup.select_one("script#__NEXT_DATA__")
+        if nd and nd.string:
+            try:
+                pp = json.loads(nd.string).get("props", {}).get("pageProps", {}) or {}
+                next_cur = str(pp.get("nextCursor") or "").strip()
+                if not next_cur and isinstance(pp.get("pagination"), dict):
+                    next_cur = str(pp["pagination"].get("nextCursor") or "").strip()
+                    next_url = str(pp["pagination"].get("nextUrl") or "").strip()
+                    if next_url:
+                        return urllib.parse.urljoin(current_url, next_url)
+                if next_cur:
+                    parsed = urllib.parse.urlparse(current_url)
+                    qs = dict(urllib.parse.parse_qsl(parsed.query, keep_blank_values=True))
+                    qs["cursor"] = next_cur
+                    return urllib.parse.urlunparse(
+                        (parsed.scheme, parsed.netloc, parsed.path, "", urllib.parse.urlencode(qs), "")
+                    )
+            except Exception:
+                pass
+        return ""
 
     @staticmethod
     def parse_search_html(
@@ -1057,43 +1146,179 @@ class SimplyHiredProvider(DiscoveryProvider):
         http = client or build_http_client(timeout=self.timeout)
         cards_by_url: dict[str, dict[str, Any]] = {}
 
-        def _fetch_search(role: str, loc: str) -> tuple[str, str, int, str, str]:
-            q_role = urllib.parse.quote_plus(role)
-            q_loc = urllib.parse.quote_plus(loc)
-            search_url = f"https://www.simplyhired.co.in/search?q={q_role}&l={q_loc}"
+        def _is_blocked(status_code: int, html_text: str) -> bool:
+            if status_code in (403, 429):
+                return True
+            low = (html_text or "").lower()
+            return any(m in low for m in ("verify you are human", "cf-turnstile", "g-recaptcha", "hcaptcha", "access denied")) and "__next_data__" not in low
+
+        def _fetch_url(target_url: str, *, apply_delay: bool) -> tuple[int, str, str]:
             try:
-                resp = fetch_with_retry(http, search_url, min_interval_sec=0.0 if client is None else self.delay_seconds)
-                return search_url, loc, resp.status_code, resp.text, ""
+                resp = fetch_with_retry(
+                    http,
+                    target_url,
+                    min_interval_sec=self.delay_seconds if apply_delay else 0.0,
+                    use_cache=(client is None),
+                )
+                return resp.status_code, resp.text, ""
             except Exception as exc:
-                return search_url, loc, 0, "", str(exc)
+                return 0, "", str(exc)
 
         def _fetch_detail(card: dict[str, Any]) -> tuple[dict[str, Any], int, str, str]:
             detail_url = card["listing_url"]
             try:
-                dresp = fetch_with_retry(http, detail_url, min_interval_sec=0.0 if client is None else self.delay_seconds)
+                dresp = fetch_with_retry(
+                    http,
+                    detail_url,
+                    min_interval_sec=self.delay_seconds if self.delay_seconds > 0 else 0.0,
+                    use_cache=(client is None),
+                )
                 return card, dresp.status_code, dresp.text, ""
             except Exception as exc:
                 return card, 0, "", str(exc)
 
         try:
-            if client is None and self.max_workers > 1 and len(self.queries) > 1:
-                with ThreadPoolExecutor(max_workers=self.max_workers) as pool:
-                    search_results = list(pool.map(lambda rl: _fetch_search(rl[0], rl[1]), self.queries))
-            else:
-                search_results = [_fetch_search(r, l) for r, l in self.queries]
+            eligible_detail_count = 0
+            aborted_blocked = False
+            for q_idx, (role, loc) in enumerate(self.queries, 1):
+                if aborted_blocked or eligible_detail_count >= self.max_details:
+                    break
+                q_role = urllib.parse.quote_plus(role)
+                q_loc = urllib.parse.quote_plus(loc)
+                page_url = f"https://www.simplyhired.co.in/search?q={q_role}&l={q_loc}"
+                consecutive_no_new = 0
+                seen_page_urls: set[str] = set()
 
-            for search_url, loc, status_code, html_text, err in search_results:
-                stats.companies_scanned += 1
-                if err:
-                    stats.errors.append(f"{search_url}: {err}")
-                    continue
-                if status_code != 200:
-                    stats.errors.append(f"{search_url}: HTTP {status_code}")
-                    continue
-                for card in self.parse_search_html(html_text, search_url=search_url, search_location=loc):
-                    url = card["listing_url"]
-                    if url not in cards_by_url:
-                        cards_by_url[url] = card
+                for page_num in range(1, self.max_pages + 1):
+                    if not page_url or page_url in seen_page_urls:
+                        break
+                    seen_page_urls.add(page_url)
+                    stats.companies_scanned += 1
+                    status_code, html_text, err = _fetch_url(page_url, apply_delay=(stats.companies_scanned > 1))
+                    qid = f"sh_{q_idx}_p{page_num}"
+
+                    if err:
+                        stats.errors.append(f"{page_url}: {err}")
+                        stats.error_category = stats.error_category or "NETWORK_ERROR"
+                        stats.retryable = True
+                        stats.query_records.append(
+                            {
+                                "query_id": qid,
+                                "role_term": role,
+                                "location_term": loc,
+                                "endpoint_url": page_url,
+                                "pages_requested": 1,
+                                "pages_fetched": 0,
+                                "outcome": "FAILED",
+                                "error_category": "NETWORK_ERROR",
+                                "retryable": True,
+                                "stop_reason": "request_error",
+                            }
+                        )
+                        break
+
+                    if _is_blocked(status_code, html_text):
+                        q_out = "RATE_LIMITED" if status_code == 429 else "BLOCKED"
+                        stats.errors.append(f"{page_url}: {q_out} (HTTP {status_code})")
+                        stats.error_category = stats.error_category or f"HTTP_{status_code or 'CAPTCHA'}"
+                        stats.retryable = True
+                        stats.query_records.append(
+                            {
+                                "query_id": qid,
+                                "role_term": role,
+                                "location_term": loc,
+                                "endpoint_url": page_url,
+                                "pages_requested": 1,
+                                "pages_fetched": 0,
+                                "outcome": q_out,
+                                "error_category": stats.error_category,
+                                "retryable": True,
+                                "stop_reason": "blocked_or_captcha",
+                            }
+                        )
+                        aborted_blocked = True
+                        break
+
+                    if status_code != 200:
+                        stats.errors.append(f"{page_url}: HTTP {status_code}")
+                        stats.error_category = stats.error_category or f"HTTP_{status_code}"
+                        stats.retryable = status_code in (500, 502, 503, 504)
+                        stats.query_records.append(
+                            {
+                                "query_id": qid,
+                                "role_term": role,
+                                "location_term": loc,
+                                "endpoint_url": page_url,
+                                "pages_requested": 1,
+                                "pages_fetched": 0,
+                                "outcome": "FAILED",
+                                "error_category": f"HTTP_{status_code}",
+                                "retryable": stats.retryable,
+                                "stop_reason": f"http_{status_code}",
+                            }
+                        )
+                        break
+
+                    parsed_cards = self.parse_search_html(html_text, search_url=page_url, search_location=loc)
+                    stats.raw_fetched += len(parsed_cards)
+                    q_block = 0
+                    q_prefilt = 0
+                    q_unseen = 0
+                    for card in parsed_cards:
+                        url = card["listing_url"]
+                        if url in self.skip_urls:
+                            q_block += 1
+                            continue
+                        if url not in cards_by_url:
+                            q_unseen += 1
+                            cards_by_url[url] = card
+                            if not self._FLUTTER_PREFILTER_RE.search(card.get("title") or "") or self._SENIOR_PREFILTER_RE.search(card.get("title") or ""):
+                                q_prefilt += 1
+                            else:
+                                eligible_detail_count += 1
+                        elif not self._FLUTTER_PREFILTER_RE.search(card.get("title") or "") or self._SENIOR_PREFILTER_RE.search(card.get("title") or ""):
+                            q_prefilt += 1
+
+                    stats.blocklist_matches += q_block
+                    stats.prefiltered_count += q_prefilt
+
+                    if q_unseen == 0:
+                        consecutive_no_new += 1
+                    else:
+                        consecutive_no_new = 0
+
+                    next_url = self.extract_next_page_url(html_text, current_url=page_url)
+                    stop_reason = ""
+                    if not parsed_cards:
+                        stop_reason = "empty_page"
+                    elif eligible_detail_count >= self.max_details:
+                        stop_reason = "detail_budget_reached"
+                    elif consecutive_no_new >= 2:
+                        stop_reason = "consecutive_no_new_urls"
+                    elif page_num >= self.max_pages:
+                        stop_reason = "page_budget_reached"
+                    elif not next_url:
+                        stop_reason = "no_next_page"
+
+                    stats.query_records.append(
+                        {
+                            "query_id": qid,
+                            "role_term": role,
+                            "location_term": loc,
+                            "endpoint_url": page_url,
+                            "pages_requested": 1,
+                            "pages_fetched": 1,
+                            "outcome": "SUCCESS" if parsed_cards else "EMPTY",
+                            "raw_listings": len(parsed_cards),
+                            "parsed_listings": len(parsed_cards),
+                            "prefiltered_listings": q_prefilt,
+                            "blocklist_matches": q_block,
+                            "stop_reason": stop_reason,
+                        }
+                    )
+                    if stop_reason:
+                        break
+                    page_url = next_url
 
             # Pre-filter obvious non-mobile, senior, and already-seen URLs before detail fetches
             filtered_cards = [
@@ -1149,10 +1374,20 @@ class SimplyHiredProvider(DiscoveryProvider):
                 if vac is not None:
                     vacancies.append(vac)
                     stats.listings_retrieved += 1
+                    stats.parsed_count += 1
                     stats.last_success_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         finally:
             if owns_client:
                 http.close()
+        if not stats.outcome:
+            if stats.errors and not vacancies:
+                stats.outcome = "BLOCKED" if "403" in stats.error_category else ("RATE_LIMITED" if "429" in stats.error_category else "FAILED")
+            elif stats.errors and vacancies:
+                stats.outcome = "PARTIAL"
+            elif vacancies:
+                stats.outcome = "SUCCESS"
+            else:
+                stats.outcome = "EMPTY"
         return vacancies, stats
 
 
@@ -1305,23 +1540,35 @@ class ProviderRegistry:
                 all_stats.append(stats)
             except Exception as exc:
                 logger.warning("Provider %s failed (isolated): %s", provider.name, exc)
-                all_stats.append(ProviderStats(provider=provider.name, errors=[str(exc)]))
+                all_stats.append(
+                    ProviderStats(
+                        provider=provider.name,
+                        errors=[str(exc)],
+                        outcome="FAILED",
+                        error_category=type(exc).__name__,
+                        retryable=True,
+                    )
+                )
         return all_vacancies, all_stats
 
 
-EXPANSION_PROVIDERS: tuple[str, ...] = ("google_jobs", "naukri", "linkedin_jobs")
+EXPANSION_PROVIDERS: tuple[str, ...] = ("google_jobs", "naukri", "linkedin_jobs", "remotive", "remoteok")
 
 
 def build_expansion_providers(
     queries: list[tuple[str, str]] | None = None,
     *,
     include_naukri: bool | None = None,
+    include_remotive: bool | None = None,
+    include_remoteok: bool | None = None,
     naukri_rate_limit_sec: float = 5.0,
 ) -> list[DiscoveryProvider]:
     """Build configured expansion providers without triggering unconfigured live calls."""
     from google_jobs_provider import GoogleJobsProvider
     from linkedin_jobs_provider import LinkedInJobsProvider
     from naukri_provider import NaukriProvider
+    from remoteok_provider import RemoteOKProvider
+    from remotive_provider import RemotiveProvider
 
     providers: list[DiscoveryProvider] = []
     if os.getenv("SERPAPI_KEY") or os.getenv("GOOGLE_JOBS_API_KEY"):
@@ -1337,6 +1584,22 @@ def build_expansion_providers(
 
     if os.getenv("LINKEDIN_ACCESS_TOKEN"):
         providers.append(LinkedInJobsProvider(queries=queries))
+
+    remotive_enabled = (
+        include_remotive
+        if include_remotive is not None
+        else os.getenv("ENABLE_REMOTIVE_DISCOVERY", "").strip().lower() in ("1", "true", "yes")
+    )
+    if remotive_enabled:
+        providers.append(RemotiveProvider())
+
+    remoteok_enabled = (
+        include_remoteok
+        if include_remoteok is not None
+        else os.getenv("ENABLE_REMOTEOK_DISCOVERY", "").strip().lower() in ("1", "true", "yes")
+    )
+    if remoteok_enabled:
+        providers.append(RemoteOKProvider())
 
     return providers
 

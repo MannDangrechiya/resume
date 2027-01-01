@@ -307,6 +307,8 @@ def check_bounces(
                             continue
                         seen_bounce_ids.add(job_id)
                         if prev_status != "BOUNCED":
+                            from followup_scheduler import cancel_pending_follow_ups
+
                             update_job(
                                 settings.db_path,
                                 job_id,
@@ -316,6 +318,7 @@ def check_bounces(
                                 email_send_allowed=False,
                                 email_verify_error=reason,
                             )
+                            cancel_pending_follow_ups(settings.db_path, job_id, reason=f"Bounce detected: {reason[:60]}")
                             bounces.append({"email": low, "reason": reason, "job_id": str(job_id)})
     except Exception as exc:
         logger.warning("IMAP bounce check skipped/failed: %s", exc)

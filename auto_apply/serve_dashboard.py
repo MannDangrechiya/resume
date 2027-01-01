@@ -13,7 +13,7 @@ sys.path.insert(0, str(BASE_DIR))
 
 from config import get_settings
 from dashboard import generate_dashboard
-from db import cancel_approval_request, decide_approval_request, get_conn, insert_job_if_new, purge_skipped_jobs, update_job
+from db import cancel_approval_request, decide_approval_request, export_manual_queues, get_conn, insert_job_if_new, purge_skipped_jobs, update_job
 
 
 def make_handler(settings):
@@ -24,6 +24,7 @@ def make_handler(settings):
     legacy_root = resolved_root if (resolved_root / "resume").exists() else settings.db_path.resolve().parent
 
     def _refresh_dashboard() -> None:
+        export_manual_queues(settings.db_path, exports_dir)
         generate_dashboard(settings.db_path, dashboard_path, proofs_dir, resume_root=legacy_root)
 
     class DashboardHandler(BaseHTTPRequestHandler):
@@ -95,8 +96,8 @@ def make_handler(settings):
                     return
                 update_job(settings.db_path, job_id, status="SKIPPED", error=reason)
                 purge_skipped_jobs(settings.db_path)
-                self._send_json(200, {"ok": True, "id": job_id, "status": "SKIPPED", "reason": reason})
                 _refresh_dashboard()
+                self._send_json(200, {"ok": True, "id": job_id, "status": "SKIPPED", "reason": reason})
                 return
 
             if path == "/api/update_job":
@@ -126,8 +127,8 @@ def make_handler(settings):
                 if hr_email:
                     kwargs["hr_email"] = hr_email
                 update_job(settings.db_path, job_id, **kwargs)
-                self._send_json(200, {"ok": True, "id": job_id, "status": new_status, "note": note})
                 _refresh_dashboard()
+                self._send_json(200, {"ok": True, "id": job_id, "status": new_status, "note": note})
                 return
 
             if path in ("/api/approve_request", "/api/reject_request", "/api/cancel_approval"):
@@ -173,8 +174,8 @@ def make_handler(settings):
                     update_job(settings.db_path, jid, status="CANCELLED", qa_notes=note or "Approval cancelled by user")
                     final_req_status = "CANCELLED"
 
-                self._send_json(200, {"ok": True, "request_id": req_id, "job_id": jid, "status": final_req_status})
                 _refresh_dashboard()
+                self._send_json(200, {"ok": True, "request_id": req_id, "job_id": jid, "status": final_req_status})
                 return
 
             # /api/add_job
@@ -218,6 +219,7 @@ def make_handler(settings):
                 status=status,
                 qa_notes=note,
             )
+            _refresh_dashboard()
             self._send_json(
                 200,
                 {
@@ -232,7 +234,7 @@ def make_handler(settings):
                     "note": note,
                 },
             )
-            _refresh_dashboard()
+            return
 
         def log_message(self, format: str, *args) -> None:
             print(f"[dashboard] {format % args}")
@@ -248,6 +250,7 @@ def main() -> None:
 
     settings = get_settings()
     dashboard_path = settings.exports_dir / "dashboard.html"
+    export_manual_queues(settings.db_path, settings.exports_dir)
     generate_dashboard(settings.db_path, dashboard_path, settings.proofs_dir)
 
     server = HTTPServer((args.host, args.port), make_handler(settings))

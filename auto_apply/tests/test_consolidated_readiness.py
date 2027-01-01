@@ -80,8 +80,8 @@ class TestConsolidatedReadiness(unittest.TestCase):
         self.assertTrue(s.require_explicit_approval)
 
     def test_scout_and_manager_skip_irrelevant_and_pass_jd_text(self) -> None:
-        insert_job_if_new(self.settings.db_path, url="https://boards.greenhouse.io/a/1", company="CoA", role="PHP Dev")
-        insert_job_if_new(self.settings.db_path, url="https://boards.greenhouse.io/a/2", company="CoB", role="Flutter Dev")
+        insert_job_if_new(self.settings.db_path, url="https://boards.greenhouse.io/a/1", company="CoA", role="PHP Dev", priority_tier=1)
+        insert_job_if_new(self.settings.db_path, url="https://boards.greenhouse.io/a/2", company="CoB", role="Flutter Dev", priority_tier=1)
         with get_conn(self.settings.db_path) as conn:
             id1 = conn.execute("SELECT id FROM jobs WHERE url = 'https://boards.greenhouse.io/a/1'").fetchone()["id"]
             id2 = conn.execute("SELECT id FROM jobs WHERE url = 'https://boards.greenhouse.io/a/2'").fetchone()["id"]

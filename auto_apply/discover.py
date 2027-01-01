@@ -85,15 +85,14 @@ def classify_role_family(role: str) -> str:
 
 
 def classify_priority_tier(url: str, company: str = "", location_hint: str = "") -> int:
-    text = f"{url} {company} {location_hint}".lower()
-    if any(k in text for k in ("ahmedabad", "gandhinagar", "gift city", "giftcity")):
-        return 1
-    host = urllib.parse.urlparse((url or "").strip()).netloc.lower().removeprefix("www.")
-    if any(host == d or host.endswith(f".{d}") for d in BLOCKED_ENTERPRISE_DOMAINS) or any(
-        g in text for g in ("tcs", "infosys", "wipro", "hcltech", "accenture", "cognizant", "capgemini", "tech mahindra")
-    ):
-        return 3
-    return 2
+    from job_verifier import classify_location_and_tier
+
+    _city, tier, _ir = classify_location_and_tier(
+        job_location=location_hint,
+        company=company,
+        url=url,
+    )
+    return tier
 
 
 def is_non_application_url(url: str) -> str | None:
@@ -454,13 +453,86 @@ def _scrape_public_boards(
     return discovered
 
 
+def record_provider_telemetry(
+    db_path: Path,
+    *,
+    run_id: str,
+    stats,
+    summary: dict,
+    duration_sec: float,
+) -> None:
+    """Persist provider-level and query-level discovery telemetry safely."""
+    import json
+    from db import record_discovery_query_run, record_discovery_run
+
+    filtered_reasons = summary.get("filtered_reasons") or {}
+    record_discovery_run(
+        db_path,
+        provider=stats.provider,
+        companies_scanned=stats.companies_scanned,
+        listings_discovered=stats.listings_retrieved,
+        details_fetched=stats.listings_retrieved,
+        active_verified=int(summary.get("verified_active", 0)) + int(summary.get("existing_active", 0)),
+        flutter_verified=int(summary.get("flutter_verified", 0)),
+        fresher_count=int(summary.get("fresher_count", 0)),
+        india_remote_count=int(summary.get("india_remote_count", 0)),
+        duplicates=int(summary.get("duplicates", 0)),
+        filtered_irrelevant=int(summary.get("filtered_irrelevant", 0)),
+        errors_count=len(stats.errors),
+        error_sample="; ".join(stats.errors[:3]),
+        duration_sec=duration_sec,
+        run_id=run_id,
+        source=stats.provider,
+        outcome=getattr(stats, "outcome", "") or "",
+        error_category=getattr(stats, "error_category", "") or "",
+        retryable=bool(getattr(stats, "retryable", False)),
+        raw_fetched=int(getattr(stats, "raw_fetched", 0) or stats.listings_retrieved),
+        parsed_count=int(getattr(stats, "parsed_count", 0) or stats.listings_retrieved),
+        prefiltered_count=int(getattr(stats, "prefiltered_count", 0)),
+        blocklist_matches=int(getattr(stats, "blocklist_matches", 0)),
+        filtered_reasons_json=json.dumps(filtered_reasons, sort_keys=True),
+        inserted_count=int(summary.get("inserted", 0)),
+        new_companies_count=int(summary.get("new_companies", 0)),
+    )
+    for qr in getattr(stats, "query_records", []) or []:
+        record_discovery_query_run(
+            db_path,
+            run_id=run_id,
+            query_id=str(qr.get("query_id") or ""),
+            provider=stats.provider,
+            source=stats.provider,
+            role_term=str(qr.get("role_term") or ""),
+            location_term=str(qr.get("location_term") or ""),
+            endpoint_url=str(qr.get("endpoint_url") or ""),
+            pages_requested=int(qr.get("pages_requested") or 0),
+            pages_fetched=int(qr.get("pages_fetched") or 0),
+            duration_sec=float(qr.get("duration_sec") or 0.0),
+            outcome=str(qr.get("outcome") or "EMPTY"),
+            error_category=str(qr.get("error_category") or ""),
+            retryable=bool(qr.get("retryable", False)),
+            raw_listings=int(qr.get("raw_listings") or 0),
+            parsed_listings=int(qr.get("parsed_listings") or 0),
+            prefiltered_listings=int(qr.get("prefiltered_listings") or 0),
+            duplicate_listings=int(qr.get("duplicate_listings") or 0),
+            blocklist_matches=int(qr.get("blocklist_matches") or 0),
+            filtered_reasons_json=json.dumps(qr.get("filtered_reasons") or {}, sort_keys=True),
+            inserted_jobs=int(qr.get("inserted_jobs") or 0),
+            new_companies=int(qr.get("new_companies") or 0),
+            stop_reason=str(qr.get("stop_reason") or ""),
+        )
+
+
 def discover_simplyhired_vacancies(
     settings: Settings,
     *,
     queries: list[tuple[str, str]] | None = None,
-    max_details: int = 150,
+    max_details: int = 80,
+    max_pages: int = 1,
+    max_queries: int | None = None,
+    delay_seconds: float = 0.3,
     exclude_irrelevant: bool = True,
     client=None,
+    run_id: str = "",
 ) -> dict:
     """Fetch SimplyHired search + full detail pages and run central verification & matching."""
     import time
@@ -481,7 +553,14 @@ def discover_simplyhired_vacancies(
             if tbl:
                 for r in conn.execute("SELECT url FROM skipped_blocklist WHERE url IS NOT NULL").fetchall():
                     skip_urls.add(str(r[0]).strip())
-    provider = SimplyHiredProvider(search_queries, max_details=max_details, skip_urls=skip_urls)
+    provider = SimplyHiredProvider(
+        search_queries,
+        max_details=max_details,
+        max_pages=max_pages,
+        max_queries=max_queries,
+        delay_seconds=delay_seconds,
+        skip_urls=skip_urls,
+    )
     vacs, stats = provider.discover(client=client)
     summary = ingest_vacancies(
         settings.db_path,
@@ -489,20 +568,11 @@ def discover_simplyhired_vacancies(
         config=DISCOVERY_CONFIG,
         exclude_irrelevant=exclude_irrelevant,
     )
-    record_discovery_run(
+    record_provider_telemetry(
         settings.db_path,
-        provider=stats.provider,
-        companies_scanned=stats.companies_scanned,
-        listings_discovered=len(vacs),
-        details_fetched=stats.listings_retrieved,
-        active_verified=summary.get("verified_active", 0),
-        flutter_verified=summary.get("flutter_verified", 0),
-        fresher_count=summary.get("fresher_count", 0),
-        india_remote_count=summary.get("india_remote_count", 0),
-        duplicates=summary.get("duplicates", 0),
-        filtered_irrelevant=summary.get("filtered_irrelevant", 0),
-        errors_count=len(stats.errors),
-        error_sample="; ".join(stats.errors[:3]),
+        run_id=run_id,
+        stats=stats,
+        summary=summary,
         duration_sec=time.monotonic() - t0,
     )
     return {
@@ -517,12 +587,113 @@ def discover_simplyhired_vacancies(
     }
 
 
+def run_local_company_discovery(
+    db_path: Path,
+    *,
+    cities: list[str] | None = None,
+    max_raw: int = 40,
+    max_new_companies: int = 15,
+    enrich_limit: int = 20,
+    enrich_workers: int = 2,
+    enrich_delay_seconds: float = 0.3,
+    run_id: str = "",
+) -> dict[str, int]:
+    """Bounded local-company discovery (Ahmedabad/Gandhinagar/GIFT City).
+
+    Inserts genuinely new companies into `companies` as COMPANY LEADS only (never fake jobs).
+    """
+    import time
+    from company_registry import enrich_registry_batch
+    from db import get_conn, record_discovery_run, upsert_company
+    from job_verifier import extract_domain, normalize_company_name
+
+    t0 = time.monotonic()
+    target_cities = cities or ["Ahmedabad", "Gandhinagar", "GIFT City"]
+    raw_items = discover_google_maps_companies(cities=target_cities, max_companies=max_raw, require_flutter=False)
+
+    existing_domains: set[str] = set()
+    existing_names: set[str] = set()
+    if db_path.exists():
+        with get_conn(db_path) as conn:
+            for r in conn.execute("SELECT company_domain, normalized_name, name FROM companies").fetchall():
+                if r["company_domain"]:
+                    existing_domains.add(str(r["company_domain"]).strip().lower().removeprefix("www."))
+                nm = str(r["normalized_name"] or normalize_company_name(str(r["name"] or ""))).strip().lower()
+                if nm:
+                    existing_names.add(nm)
+
+    new_companies = 0
+    dedup_skipped = 0
+    for item in raw_items:
+        if new_companies >= max_new_companies:
+            break
+        comp_name = str(item.get("company") or "").strip()
+        dom = (str(item.get("company_domain") or "") or extract_domain(str(item.get("official_url") or item.get("url") or ""))).strip().lower().removeprefix("www.")
+        norm_name = normalize_company_name(comp_name)
+        if not dom or not comp_name:
+            continue
+        if dom in existing_domains or (norm_name and norm_name in existing_names):
+            dedup_skipped += 1
+            continue
+        existing_domains.add(dom)
+        if norm_name:
+            existing_names.add(norm_name)
+        upsert_company(
+            db_path,
+            company_domain=dom,
+            normalized_name=norm_name,
+            name=comp_name,
+            official_url=str(item.get("official_url") or ""),
+            career_url=str(item.get("career_url") or ""),
+            ats_provider="",
+            ats_slug="",
+            city=str(item.get("city") or ""),
+            source="google_maps",
+            source_evidence=str(item.get("source_evidence") or "gmaps_local_lead"),
+            verified=False,
+            verification_status="NEEDS_REVIEW" if item.get("career_url") else "UNVERIFIED",
+            confidence=min(55, int(item.get("confidence") or 40)),
+        )
+        new_companies += 1
+
+    enrich_res = enrich_registry_batch(
+        db_path,
+        limit=enrich_limit,
+        workers=enrich_workers,
+        delay_seconds=enrich_delay_seconds,
+        stop_on_block_threshold=3,
+    )
+    record_discovery_run(
+        db_path,
+        provider="google_maps_companies",
+        companies_scanned=len(raw_items),
+        listings_discovered=0,
+        details_fetched=0,
+        duplicates=dedup_skipped,
+        duration_sec=time.monotonic() - t0,
+        run_id=run_id,
+        source="google_maps",
+        outcome="SUCCESS" if raw_items else "EMPTY",
+        raw_fetched=len(raw_items),
+        inserted_count=0,
+        new_companies_count=new_companies,
+    )
+    return {
+        "raw_inspected": len(raw_items),
+        "new_companies": new_companies,
+        "duplicates_skipped": dedup_skipped,
+        "enriched_attempted": int(enrich_res.get("attempted", 0)),
+        "validated_ats_boards": int(enrich_res.get("validated_ats_boards", 0)),
+    }
+
+
 def run_discovery(
     settings: Settings,
     max_new: int = 150,
     *,
     include_public_boards: bool = True,
     include_maps_and_excel: bool = True,
+    run_id: str = "",
 ) -> int:
     inserted = 0
     if include_public_boards:
@@ -530,6 +701,7 @@ def run_discovery(
             settings,
             max_details=min(max_new, 80),
             exclude_irrelevant=True,
+            run_id=run_id,
         )
         inserted += int(sh_res.get("summary", {}).get("inserted", 0))
 
@@ -583,6 +755,7 @@ def ingest_vacancies(
     from db import upsert_company, upsert_verified_vacancy
     from job_verifier import (
         Deduplicator,
+        classify_location_and_tier,
         evaluate_location_eligibility,
         extract_domain,
         extract_experience_requirement,
@@ -607,6 +780,8 @@ def ingest_vacancies(
         "fresher_count": 0,
         "india_remote_count": 0,
         "filtered_irrelevant": 0,
+        "new_companies": 0,
+        "filtered_reasons": {},
     }
 
     for vac in vacancies:
@@ -645,6 +820,17 @@ def ingest_vacancies(
             )
         ):
             summary["filtered_irrelevant"] += 1
+            reasons = summary["filtered_reasons"]
+            if match.category == "NOT_RELEVANT":
+                reasons["not_relevant"] = reasons.get("not_relevant", 0) + 1
+            elif verification.verification_status == "VERIFIED_CLOSED":
+                reasons["verified_closed"] = reasons.get("verified_closed", 0) + 1
+            elif verification.verification_status == "INVALID_LISTING":
+                reasons["invalid_listing"] = reasons.get("invalid_listing", 0) + 1
+            elif is_senior_role(vac.title):
+                reasons["senior_role"] = reasons.get("senior_role", 0) + 1
+            elif is_stale_board_listing:
+                reasons["stale_listing"] = reasons.get("stale_listing", 0) + 1
             continue
 
         if is_dup:
@@ -691,7 +877,18 @@ def ingest_vacancies(
         if india_remote == "YES":
             summary["india_remote_count"] += 1
 
-        tier = 1 if loc_class == "NEARBY_AHMEDABAD" else (2 if loc_class == "INDIA_REMOTE" else 3)
+        _city, tier, _ir = classify_location_and_tier(
+            job_location=vac.location,
+            workplace_type=vac.workplace_type,
+            india_remote_eligible=india_remote,
+            description=vac.description,
+            company=vac.company,
+            role=vac.title,
+            url=vac.listing_url,
+            source=vac.source,
+            hr_email=vac.hr_email,
+            config=cfg,
+        )
         job_id, is_new = upsert_verified_vacancy(
             db_path,
             url=vac.listing_url,
@@ -719,6 +916,7 @@ def ingest_vacancies(
             verification_evidence=verification.evidence,
             verification_confidence=verification.confidence,
             match_score=match.score,
+            discovery_score=match.score,
             match_category=match.category,
             match_breakdown_json=match.breakdown_json(),
             match_explanation=match.explanation_text(),
@@ -748,6 +946,7 @@ def run_verified_discovery(
     include_career_pages: bool = True,
     max_career_sites: int = 20,
     exclude_irrelevant: bool = True,
+    run_id: str = "",
 ) -> dict:
     """Safe, read-only discovery scan using documented public ATS feeds & prioritized official career pages."""
     import time
@@ -767,16 +966,34 @@ def run_verified_discovery(
     # Pull previously registered ATS boards & bounded career sites from companies table if none passed
     if all(x is None for x in (greenhouse_boards, lever_boards, ashby_boards, smartrecruiters_boards, keka_boards, career_sites)):
         greenhouse_boards, lever_boards, ashby_boards, smartrecruiters_boards, keka_boards, career_sites = [], [], [], [], [], []
+        from config import EXCLUDED_COMPANIES
+
         with get_conn(settings.db_path) as conn:
             rows = conn.execute(
                 """
                 SELECT * FROM companies
-                ORDER BY CASE WHEN verification_status = 'VERIFIED' THEN 0 ELSE 1 END ASC,
-                         COALESCE(last_checked_at, '') ASC,
-                         id ASC
+                ORDER BY
+                    CASE
+                        WHEN LOWER(COALESCE(city, '') || ' ' || COALESCE(location, '') || ' ' || COALESCE(name, ''))
+                             LIKE '%ahmedabad%'
+                          OR LOWER(COALESCE(city, '') || ' ' || COALESCE(location, '') || ' ' || COALESCE(name, ''))
+                             LIKE '%gandhinagar%'
+                          OR LOWER(COALESCE(city, '') || ' ' || COALESCE(location, '') || ' ' || COALESCE(name, ''))
+                             LIKE '%gift%'
+                          OR LOWER(COALESCE(city, '') || ' ' || COALESCE(location, '') || ' ' || COALESCE(name, ''))
+                             LIKE '%gujarat%'
+                        THEN 0 ELSE 1
+                    END ASC,
+                    COALESCE(is_mnc, 0) ASC,
+                    CASE WHEN verification_status = 'VERIFIED' THEN 0 ELSE 1 END ASC,
+                    COALESCE(last_checked_at, '') ASC,
+                    id ASC
                 """
             ).fetchall()
         for r in rows:
+            comp_name_low = str(r["name"] or "").lower()
+            if any(ex in comp_name_low for ex in EXCLUDED_COMPANIES):
+                continue
             entry = {
                 "slug": str(r["ats_slug"] or ""),
                 "company": str(r["name"] or ""),
@@ -830,6 +1047,8 @@ def run_verified_discovery(
         "fresher_count": 0,
         "india_remote_count": 0,
         "filtered_irrelevant": 0,
+        "new_companies": 0,
+        "filtered_reasons": {},
     }
     stats: list[ProviderStats] = []
     for provider in providers:
@@ -838,27 +1057,29 @@ def run_verified_discovery(
             p_vacs, s = provider.discover()
         except Exception as exc:
             logger.warning("Provider %s failed (isolated): %s", provider.name, exc)
-            s = ProviderStats(provider=provider.name, errors=[str(exc)])
+            s = ProviderStats(
+                provider=provider.name,
+                errors=[str(exc)],
+                outcome="FAILED",
+                error_category=type(exc).__name__,
+                retryable=True,
+            )
             p_vacs = []
         p_summary = ingest_vacancies(settings.db_path, p_vacs, exclude_irrelevant=exclude_irrelevant)
         p_elapsed = time.monotonic() - pt0
         stats.append(s)
         for k, v in p_summary.items():
-            total_summary[k] = total_summary.get(k, 0) + int(v)
-        record_discovery_run(
+            if isinstance(v, int):
+                total_summary[k] = total_summary.get(k, 0) + int(v)
+            elif k == "filtered_reasons" and isinstance(v, dict):
+                merged = total_summary.setdefault("filtered_reasons", {})
+                for rk, rv in v.items():
+                    merged[rk] = merged.get(rk, 0) + int(rv)
+        record_provider_telemetry(
             settings.db_path,
-            provider=s.provider,
-            companies_scanned=s.companies_scanned,
-            listings_discovered=s.listings_retrieved,
-            details_fetched=s.listings_retrieved,
-            active_verified=p_summary.get("verified_active", 0) + p_summary.get("existing_active", 0),
-            flutter_verified=p_summary.get("flutter_verified", 0),
-            fresher_count=p_summary.get("fresher_count", 0),
-            india_remote_count=p_summary.get("india_remote_count", 0),
-            duplicates=p_summary.get("duplicates", 0),
-            filtered_irrelevant=p_summary.get("filtered_irrelevant", 0),
-            errors_count=len(s.errors),
-            error_sample="; ".join(s.errors[:3]),
+            run_id=run_id,
+            stats=s,
+            summary=p_summary,
             duration_sec=p_elapsed,
         )
     summary = total_summary

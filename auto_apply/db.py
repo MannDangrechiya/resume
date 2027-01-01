@@ -112,22 +112,23 @@ def infer_priority_tier(
     qa_notes: str = "",
     error: str = "",
     job_location: str = "",
+    workplace_type: str = "",
+    india_remote_eligible: str = "UNKNOWN",
 ) -> int:
-    """Classify job row into priority tier: 1 (Ahm/Gnr/GIFT), 2 (Remote/Gujarat), 3 (Other India/Enterprise)."""
-    low_url = (url or "").lower()
-    if "simplyhired." in low_url and "/search" in low_url:
-        haystack = company or ""
-    else:
-        netloc = urlparse(url).netloc if "://" in (url or "") else ""
-        haystack = " ".join(x for x in (company, role, job_location, hr_email, netloc, qa_notes, error) if x)
+    """Classify job row into priority tier using the single unified location/tier classifier."""
+    from job_verifier import classify_location_and_tier
 
-    if TIER_1_RE.search(haystack):
-        return 1
-    if TIER_2_GUJARAT_RE.search(haystack):
-        return 2
-    if OTHER_INDIA_RE.search(haystack) or source == "companies_xlsx":
-        return 3
-    return 2
+    _city, tier, _ir = classify_location_and_tier(
+        job_location=job_location,
+        workplace_type=workplace_type,
+        india_remote_eligible=india_remote_eligible,
+        company=company,
+        role=role,
+        url=url,
+        source=source,
+        hr_email=hr_email,
+    )
+    return tier
 
 
 def backfill_priority_tiers(db_path: Path) -> dict[int, int]:
@@ -138,22 +139,32 @@ def backfill_priority_tiers(db_path: Path) -> dict[int, int]:
     with get_conn(db_path) as conn:
         rows = conn.execute(
             """
-            SELECT id, company, role, url, source, hr_email, qa_notes, error, job_location, priority_tier
+            SELECT id, company, role, url, source, hr_email, job_location,
+                   workplace_type, india_remote_eligible, priority_tier
             FROM jobs
             WHERE status IN ('DISCOVERED', 'QA_APPROVED')
             """
         ).fetchall()
         updates: list[tuple[int, int]] = []
         for r in rows:
+            has_structured_loc = bool(
+                str(r["job_location"] or "").strip()
+                or str(r["workplace_type"] or "").strip()
+                or str(r["india_remote_eligible"] or "UNKNOWN").upper() != "UNKNOWN"
+            )
+            if not has_structured_loc and r["priority_tier"] in (1, 2, 3):
+                tier = int(r["priority_tier"])
+                counts[tier] = counts.get(tier, 0) + 1
+                continue
             tier = infer_priority_tier(
                 company=str(r["company"] or ""),
                 role=str(r["role"] or ""),
                 url=str(r["url"] or ""),
                 source=str(r["source"] or ""),
                 hr_email=str(r["hr_email"] or ""),
-                qa_notes=str(r["qa_notes"] or ""),
-                error=str(r["error"] or ""),
                 job_location=str(r["job_location"] or ""),
+                workplace_type=str(r["workplace_type"] or ""),
+                india_remote_eligible=str(r["india_remote_eligible"] or "UNKNOWN"),
             )
             counts[tier] = counts.get(tier, 0) + 1
             if int(r["priority_tier"] or 0) != tier:
@@ -291,10 +302,49 @@ def init_db(db_path: Path) -> None:
             ("prepared_at", "ALTER TABLE jobs ADD COLUMN prepared_at TEXT NOT NULL DEFAULT ''"),
             ("retry_count", "ALTER TABLE jobs ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0"),
             ("last_error_at", "ALTER TABLE jobs ADD COLUMN last_error_at TEXT NOT NULL DEFAULT ''"),
+            ("discovery_score", "ALTER TABLE jobs ADD COLUMN discovery_score INTEGER DEFAULT NULL"),
+            ("tailor_score", "ALTER TABLE jobs ADD COLUMN tailor_score INTEGER DEFAULT NULL"),
+            ("applied_at", "ALTER TABLE jobs ADD COLUMN applied_at TEXT DEFAULT NULL"),
         ]
         for col_name, ddl in job_migrations:
             if col_name not in job_cols:
                 conn.execute(ddl)
+
+        # Safe unambiguous backfill for separated score scales
+        conn.execute(
+            """
+            UPDATE jobs
+            SET discovery_score = match_score
+            WHERE discovery_score IS NULL
+              AND match_score BETWEEN 11 AND 100
+            """
+        )
+        conn.execute(
+            """
+            UPDATE jobs
+            SET discovery_score = match_score
+            WHERE discovery_score IS NULL
+              AND match_score BETWEEN 0 AND 10
+              AND COALESCE(match_breakdown_json, '') != ''
+              AND COALESCE(pitch, '') = ''
+              AND COALESCE(prepared_at, '') = ''
+              AND status = 'DISCOVERED'
+            """
+        )
+        conn.execute(
+            """
+            UPDATE jobs
+            SET tailor_score = match_score
+            WHERE tailor_score IS NULL
+              AND match_score BETWEEN 1 AND 10
+              AND (
+                  COALESCE(prepared_at, '') != ''
+                  OR COALESCE(cover_letter_text, '') != ''
+                  OR COALESCE(pitch, '') != ''
+                  OR status IN ('QA_APPROVED', 'QA_REJECTED', 'AWAITING_APPROVAL', 'APPLIED_EMAIL', 'APPLIED_FORM', 'BOUNCED', 'REPLIED', 'INTERVIEW')
+              )
+            """
+        )
 
         # Phase 4 company registry table
         conn.execute(
@@ -405,10 +455,79 @@ def init_db(db_path: Path) -> None:
                 errors_count INTEGER NOT NULL DEFAULT 0,
                 error_sample TEXT NOT NULL DEFAULT '',
                 duration_sec REAL NOT NULL DEFAULT 0.0,
-                recorded_at TEXT NOT NULL
+                recorded_at TEXT NOT NULL,
+                run_id TEXT NOT NULL DEFAULT '',
+                source TEXT NOT NULL DEFAULT '',
+                outcome TEXT NOT NULL DEFAULT 'SUCCESS',
+                error_category TEXT NOT NULL DEFAULT '',
+                retryable INTEGER NOT NULL DEFAULT 0,
+                raw_fetched INTEGER NOT NULL DEFAULT 0,
+                parsed_count INTEGER NOT NULL DEFAULT 0,
+                prefiltered_count INTEGER NOT NULL DEFAULT 0,
+                blocklist_matches INTEGER NOT NULL DEFAULT 0,
+                filtered_reasons_json TEXT NOT NULL DEFAULT '{}',
+                inserted_count INTEGER NOT NULL DEFAULT 0,
+                new_companies_count INTEGER NOT NULL DEFAULT 0,
+                started_at TEXT NOT NULL DEFAULT '',
+                finished_at TEXT NOT NULL DEFAULT ''
             )
             """
         )
+        dr_cols = {r["name"] for r in conn.execute("PRAGMA table_info(discovery_runs)").fetchall()}
+        for col_name, ddl in (
+            ("run_id", "ALTER TABLE discovery_runs ADD COLUMN run_id TEXT NOT NULL DEFAULT ''"),
+            ("source", "ALTER TABLE discovery_runs ADD COLUMN source TEXT NOT NULL DEFAULT ''"),
+            ("outcome", "ALTER TABLE discovery_runs ADD COLUMN outcome TEXT NOT NULL DEFAULT 'SUCCESS'"),
+            ("error_category", "ALTER TABLE discovery_runs ADD COLUMN error_category TEXT NOT NULL DEFAULT ''"),
+            ("retryable", "ALTER TABLE discovery_runs ADD COLUMN retryable INTEGER NOT NULL DEFAULT 0"),
+            ("raw_fetched", "ALTER TABLE discovery_runs ADD COLUMN raw_fetched INTEGER NOT NULL DEFAULT 0"),
+            ("parsed_count", "ALTER TABLE discovery_runs ADD COLUMN parsed_count INTEGER NOT NULL DEFAULT 0"),
+            ("prefiltered_count", "ALTER TABLE discovery_runs ADD COLUMN prefiltered_count INTEGER NOT NULL DEFAULT 0"),
+            ("blocklist_matches", "ALTER TABLE discovery_runs ADD COLUMN blocklist_matches INTEGER NOT NULL DEFAULT 0"),
+            ("filtered_reasons_json", "ALTER TABLE discovery_runs ADD COLUMN filtered_reasons_json TEXT NOT NULL DEFAULT '{}'"),
+            ("inserted_count", "ALTER TABLE discovery_runs ADD COLUMN inserted_count INTEGER NOT NULL DEFAULT 0"),
+            ("new_companies_count", "ALTER TABLE discovery_runs ADD COLUMN new_companies_count INTEGER NOT NULL DEFAULT 0"),
+            ("started_at", "ALTER TABLE discovery_runs ADD COLUMN started_at TEXT NOT NULL DEFAULT ''"),
+            ("finished_at", "ALTER TABLE discovery_runs ADD COLUMN finished_at TEXT NOT NULL DEFAULT ''"),
+        ):
+            if col_name not in dr_cols:
+                conn.execute(ddl)
+
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS discovery_query_runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                run_id TEXT NOT NULL DEFAULT '',
+                query_id TEXT NOT NULL DEFAULT '',
+                provider TEXT NOT NULL,
+                source TEXT NOT NULL DEFAULT '',
+                role_term TEXT NOT NULL DEFAULT '',
+                location_term TEXT NOT NULL DEFAULT '',
+                endpoint_url TEXT NOT NULL DEFAULT '',
+                pages_requested INTEGER NOT NULL DEFAULT 0,
+                pages_fetched INTEGER NOT NULL DEFAULT 0,
+                started_at TEXT NOT NULL DEFAULT '',
+                finished_at TEXT NOT NULL DEFAULT '',
+                duration_sec REAL NOT NULL DEFAULT 0.0,
+                outcome TEXT NOT NULL DEFAULT 'EMPTY',
+                error_category TEXT NOT NULL DEFAULT '',
+                retryable INTEGER NOT NULL DEFAULT 0,
+                raw_listings INTEGER NOT NULL DEFAULT 0,
+                parsed_listings INTEGER NOT NULL DEFAULT 0,
+                prefiltered_listings INTEGER NOT NULL DEFAULT 0,
+                duplicate_listings INTEGER NOT NULL DEFAULT 0,
+                blocklist_matches INTEGER NOT NULL DEFAULT 0,
+                filtered_reasons_json TEXT NOT NULL DEFAULT '{}',
+                inserted_jobs INTEGER NOT NULL DEFAULT 0,
+                new_companies INTEGER NOT NULL DEFAULT 0,
+                recorded_at TEXT NOT NULL,
+                stop_reason TEXT NOT NULL DEFAULT ''
+            )
+            """
+        )
+        dqr_cols = {r["name"] for r in conn.execute("PRAGMA table_info(discovery_query_runs)").fetchall()}
+        if "stop_reason" not in dqr_cols:
+            conn.execute("ALTER TABLE discovery_query_runs ADD COLUMN stop_reason TEXT NOT NULL DEFAULT ''")
 
         # Master Implementation: idempotent Gmail event tracking
         conn.execute(
@@ -424,6 +543,48 @@ def init_db(db_path: Path) -> None:
                 matched_by TEXT NOT NULL DEFAULT '',
                 received_at TEXT NOT NULL DEFAULT '',
                 synced_at TEXT NOT NULL
+            )
+            """
+        )
+
+        # Phase 3A: Append-only application provenance events
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS application_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                job_id INTEGER NOT NULL,
+                event_type TEXT NOT NULL,
+                channel TEXT NOT NULL DEFAULT '',
+                target TEXT NOT NULL DEFAULT '',
+                approval_request_id INTEGER DEFAULT NULL,
+                content_hash TEXT NOT NULL DEFAULT '',
+                applied_at TEXT DEFAULT NULL,
+                evidence TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+
+        # Phase 3A: Safe follow-up drafts (never auto-sent)
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS follow_ups (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                job_id INTEGER NOT NULL,
+                provenance_event_id INTEGER NOT NULL,
+                channel TEXT NOT NULL DEFAULT 'EMAIL',
+                target TEXT NOT NULL DEFAULT '',
+                subject TEXT NOT NULL DEFAULT '',
+                body TEXT NOT NULL DEFAULT '',
+                due_at TEXT NOT NULL,
+                timezone TEXT NOT NULL DEFAULT 'Asia/Kolkata (IST, +05:30)',
+                status TEXT NOT NULL DEFAULT 'DRAFT',
+                content_hash TEXT NOT NULL DEFAULT '',
+                approval_request_id INTEGER DEFAULT NULL,
+                cancel_reason TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE(job_id, provenance_event_id)
             )
             """
         )
@@ -468,6 +629,9 @@ def init_db(db_path: Path) -> None:
             ("idx_approval_job_status", "CREATE INDEX IF NOT EXISTS idx_approval_job_status ON approval_requests(job_id, status)"),
             ("idx_gmail_events_job_id", "CREATE INDEX IF NOT EXISTS idx_gmail_events_job_id ON gmail_events(job_id)"),
             ("idx_discovery_runs_provider", "CREATE INDEX IF NOT EXISTS idx_discovery_runs_provider ON discovery_runs(provider, recorded_at)"),
+            ("idx_discovery_query_runs_run", "CREATE INDEX IF NOT EXISTS idx_discovery_query_runs_run ON discovery_query_runs(run_id, provider)"),
+            ("idx_application_events_job", "CREATE INDEX IF NOT EXISTS idx_application_events_job ON application_events(job_id, event_type)"),
+            ("idx_follow_ups_job_status", "CREATE INDEX IF NOT EXISTS idx_follow_ups_job_status ON follow_ups(job_id, status)"),
         ]
         for idx_name, ddl in index_ddls:
             if idx_name not in existing_indexes:
@@ -885,7 +1049,7 @@ def get_jobs_by_status(db_path: Path, status: str, limit: int = 50) -> list[dict
             """
             SELECT * FROM jobs
             WHERE status = ?
-            ORDER BY priority_tier ASC, COALESCE(match_score, 0) DESC, id ASC
+            ORDER BY priority_tier ASC, COALESCE(discovery_score, CASE WHEN tailor_score IS NULL THEN match_score ELSE NULL END, 0) DESC, id ASC
             LIMIT ?
             """,
             (status, limit),
@@ -894,7 +1058,7 @@ def get_jobs_by_status(db_path: Path, status: str, limit: int = 50) -> list[dict
 
 
 def get_pending_jobs(db_path: Path, limit: int = 50) -> list[dict[str, Any]]:
-    """Fetch DISCOVERED jobs ordered strictly by priority_tier ASC, match_score DESC, id ASC.
+    """Fetch DISCOVERED jobs ordered strictly by priority_tier ASC, discovery_score DESC, id ASC.
 
     Skips simplyhired.co.in/search?... listing URLs and bare enterprise homepages without HR emails
     so they do not consume batch --limit slots.
@@ -905,7 +1069,7 @@ def get_pending_jobs(db_path: Path, limit: int = 50) -> list[dict[str, Any]]:
             SELECT * FROM jobs
             WHERE status = 'DISCOVERED'
                OR (status = 'ERROR' AND COALESCE(retry_count, 0) < 3)
-            ORDER BY (status = 'DISCOVERED') DESC, priority_tier ASC, COALESCE(match_score, 0) DESC, id ASC
+            ORDER BY (status = 'DISCOVERED') DESC, priority_tier ASC, COALESCE(discovery_score, CASE WHEN tailor_score IS NULL THEN match_score ELSE NULL END, 0) DESC, id ASC
             """
         ).fetchall()
     selected: list[dict[str, Any]] = []
@@ -925,6 +1089,8 @@ def update_job(
     *,
     status: str | None = None,
     match_score: int | None = None,
+    discovery_score: int | None = None,
+    tailor_score: int | None = None,
     pitch: str | None = None,
     qa_notes: str | None = None,
     hr_email: str | None = None,
@@ -956,6 +1122,12 @@ def update_job(
     if match_score is not None:
         fields.append("match_score = ?")
         values.append(match_score)
+    if discovery_score is not None:
+        fields.append("discovery_score = ?")
+        values.append(int(discovery_score))
+    if tailor_score is not None:
+        fields.append("tailor_score = ?")
+        values.append(int(tailor_score))
     if pitch is not None:
         fields.append("pitch = ?")
         values.append(pitch)
@@ -1250,24 +1422,54 @@ def get_companies_for_enrichment(
     limit: int = 25,
     offset: int = 0,
     include_verified: bool = False,
+    min_recheck_hours: int = 0,
+    force: bool = False,
 ) -> list[dict[str, Any]]:
-    now = _ist_now()
+    now_dt = datetime.now(IST)
+    now = now_dt.strftime("%Y-%m-%dT%H:%M:%S%z")
+    recheck_cutoff = (
+        (now_dt - timedelta(hours=max(1, int(min_recheck_hours)))).strftime("%Y-%m-%dT%H:%M:%S%z")
+        if min_recheck_hours > 0 and not force
+        else ""
+    )
+    order_clause = """
+        ORDER BY
+            CASE
+                WHEN LOWER(COALESCE(city, '') || ' ' || COALESCE(location, '') || ' ' || COALESCE(name, '')) LIKE '%ahmedabad%'
+                  OR LOWER(COALESCE(city, '') || ' ' || COALESCE(location, '') || ' ' || COALESCE(name, '')) LIKE '%gandhinagar%'
+                  OR LOWER(COALESCE(city, '') || ' ' || COALESCE(location, '') || ' ' || COALESCE(name, '')) LIKE '%gift%'
+                  OR LOWER(COALESCE(city, '') || ' ' || COALESCE(location, '') || ' ' || COALESCE(name, '')) LIKE '%gujarat%'
+                THEN 0 ELSE 1
+            END ASC,
+            retry_count ASC,
+            last_checked_at ASC,
+            id ASC
+    """
     with get_conn(db_path) as conn:
         if include_verified:
-            rows = conn.execute(
-                "SELECT * FROM companies ORDER BY last_checked_at ASC, id ASC LIMIT ? OFFSET ?",
-                (int(limit), int(offset)),
-            ).fetchall()
+            if recheck_cutoff:
+                rows = conn.execute(
+                    f"SELECT * FROM companies WHERE (last_checked_at = '' OR last_checked_at <= ?) {order_clause} LIMIT ? OFFSET ?",
+                    (recheck_cutoff, int(limit), int(offset)),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    f"SELECT * FROM companies {order_clause} LIMIT ? OFFSET ?",
+                    (int(limit), int(offset)),
+                ).fetchall()
         else:
+            where_parts = ["verified = 0"]
+            params: list[Any] = []
+            if not force:
+                where_parts.append("(next_retry_at = '' OR next_retry_at <= ?)")
+                params.append(now)
+                if recheck_cutoff:
+                    where_parts.append("(last_checked_at = '' OR last_checked_at <= ?)")
+                    params.append(recheck_cutoff)
+            params.extend([int(limit), int(offset)])
             rows = conn.execute(
-                """
-                SELECT * FROM companies
-                WHERE verified = 0
-                  AND (next_retry_at = '' OR next_retry_at <= ?)
-                ORDER BY retry_count ASC, last_checked_at ASC, id ASC
-                LIMIT ? OFFSET ?
-                """,
-                (now, int(limit), int(offset)),
+                f"SELECT * FROM companies WHERE {' AND '.join(where_parts)} {order_clause} LIMIT ? OFFSET ?",
+                params,
             ).fetchall()
         return [dict(r) for r in rows]
 
@@ -1278,6 +1480,42 @@ def get_discovery_coverage_stats(db_path: Path) -> dict[str, Any]:
     with get_conn(db_path) as conn:
         total_companies = conn.execute("SELECT COUNT(*) FROM companies").fetchone()[0]
         verified_companies = conn.execute("SELECT COUNT(*) FROM companies WHERE verified = 1").fetchone()[0]
+        reachable_official = conn.execute(
+            "SELECT COUNT(*) FROM companies WHERE last_success_at != ''"
+        ).fetchone()[0]
+        configured_career_urls = conn.execute(
+            """
+            SELECT COUNT(*) FROM companies
+            WHERE TRIM(COALESCE(career_url, '')) != ''
+              AND TRIM(REPLACE(REPLACE(LOWER(career_url), 'https://', ''), 'http://', '')) LIKE '%/%'
+              AND RTRIM(SUBSTR(career_url, INSTR(career_url, '://') + 3), '/') LIKE '%/%'
+            """
+        ).fetchone()[0]
+        reachable_career_pages = conn.execute(
+            """
+            SELECT COUNT(*) FROM companies
+            WHERE TRIM(COALESCE(career_url, '')) != ''
+              AND RTRIM(SUBSTR(career_url, INSTR(career_url, '://') + 3), '/') LIKE '%/%'
+              AND last_success_at != ''
+            """
+        ).fetchone()[0]
+        validated_career_pages = conn.execute(
+            """
+            SELECT COUNT(*) FROM companies
+            WHERE TRIM(COALESCE(career_url, '')) != ''
+              AND RTRIM(SUBSTR(career_url, INSTR(career_url, '://') + 3), '/') LIKE '%/%'
+              AND verified = 1
+            """
+        ).fetchone()[0]
+        plausible_career = reachable_career_pages
+        validated_ats = conn.execute(
+            """
+            SELECT COUNT(*) FROM companies
+            WHERE verified = 1
+              AND LOWER(COALESCE(ats_provider, '')) IN ('greenhouse', 'lever', 'ashby', 'smartrecruiters', 'keka')
+              AND TRIM(COALESCE(ats_slug, '')) != ''
+            """
+        ).fetchone()[0]
         review_companies = conn.execute(
             "SELECT COUNT(*) FROM companies WHERE verification_status IN ('NEEDS_REVIEW', 'UNVERIFIED')"
         ).fetchone()[0]
@@ -1292,6 +1530,13 @@ def get_discovery_coverage_stats(db_path: Path) -> dict[str, Any]:
         total_jobs = conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0]
         return {
             "total_companies": int(total_companies),
+            "registered_companies": int(total_companies),
+            "reachable_official_sites": int(reachable_official),
+            "configured_career_urls": int(configured_career_urls),
+            "reachable_career_pages": int(reachable_career_pages),
+            "validated_career_pages": int(validated_career_pages),
+            "plausible_career_pages": int(plausible_career),
+            "validated_supported_ats_boards": int(validated_ats),
             "verified_companies": int(verified_companies),
             "review_companies": int(review_companies),
             "scanned_companies": int(scanned_companies),
@@ -1352,6 +1597,7 @@ def upsert_verified_vacancy(
     verification_evidence: str = "",
     verification_confidence: int = 0,
     match_score: int | None = None,
+    discovery_score: int | None = None,
     match_category: str = "",
     match_breakdown_json: str = "",
     match_explanation: str = "",
@@ -1372,6 +1618,8 @@ def upsert_verified_vacancy(
     now = _ist_now()
     canonical_url = url.strip()
     is_new = False
+    eff_discovery_score = discovery_score if discovery_score is not None else match_score
+    eff_compat_score = match_score if match_score is not None else discovery_score
 
     with get_conn(db_path) as conn:
         target_id = duplicate_of_id
@@ -1410,7 +1658,8 @@ def upsert_verified_vacancy(
                     verification_reason = CASE WHEN ? = 'DUPLICATE' AND verification_status IN ('VERIFIED_ACTIVE', 'VERIFIED_CLOSED', 'NEEDS_REVIEW', 'UNVERIFIED', 'INVALID_LISTING') THEN verification_reason ELSE ? END,
                     verification_evidence = CASE WHEN ? = 'DUPLICATE' AND verification_status IN ('VERIFIED_ACTIVE', 'VERIFIED_CLOSED', 'NEEDS_REVIEW', 'UNVERIFIED', 'INVALID_LISTING') THEN verification_evidence ELSE ? END,
                     verification_confidence = CASE WHEN ? = 'DUPLICATE' AND verification_status IN ('VERIFIED_ACTIVE', 'VERIFIED_CLOSED', 'NEEDS_REVIEW', 'UNVERIFIED', 'INVALID_LISTING') THEN verification_confidence ELSE ? END,
-                    match_score = COALESCE(?, match_score),
+                    discovery_score = COALESCE(?, discovery_score),
+                    match_score = COALESCE(match_score, ?),
                     match_category = CASE WHEN ? != '' THEN ? ELSE match_category END,
                     match_breakdown_json = CASE WHEN ? != '' THEN ? ELSE match_breakdown_json END,
                     match_explanation = CASE WHEN ? != '' THEN ? ELSE match_explanation END,
@@ -1440,7 +1689,8 @@ def upsert_verified_vacancy(
                     verification_status, verification_reason,
                     verification_status, verification_evidence,
                     verification_status, int(verification_confidence),
-                    match_score,
+                    eff_discovery_score,
+                    eff_compat_score,
                     match_category, match_category,
                     match_breakdown_json, match_breakdown_json,
                     match_explanation, match_explanation,
@@ -1458,7 +1708,7 @@ def upsert_verified_vacancy(
                 """
                 INSERT INTO jobs (
                     url, company, role, source, hr_email, priority_tier, role_family,
-                    status, match_score, company_domain,
+                    status, match_score, discovery_score, company_domain,
                     ats_provider, ats_job_id, official_company_url, career_page_url,
                     official_listing_url, application_url, job_location, workplace_type,
                     india_remote_eligible, experience_req, jd_text, company_size,
@@ -1469,7 +1719,7 @@ def upsert_verified_vacancy(
                     created_at, updated_at
                 ) VALUES (
                     ?, ?, ?, ?, ?, ?, ?,
-                    'DISCOVERED', ?, ?,
+                    'DISCOVERED', ?, ?, ?,
                     ?, ?, ?, ?,
                     ?, ?, ?, ?,
                     ?, ?, ?, ?,
@@ -1482,7 +1732,7 @@ def upsert_verified_vacancy(
                 """,
                 (
                     canonical_url, company.strip(), role.strip(), source.strip(), hr_email.strip(),
-                    int(priority_tier), role_family.strip() or "flutter", match_score, company_domain.strip(),
+                    int(priority_tier), role_family.strip() or "flutter", eff_compat_score, eff_discovery_score, company_domain.strip(),
                     ats_provider.strip(), ats_job_id.strip(), official_company_url.strip(), career_page_url.strip(),
                     official_listing_url.strip(), application_url.strip(), job_location.strip(), workplace_type.strip(),
                     india_remote_eligible, experience_req, jd_text, company_size,
@@ -1678,6 +1928,24 @@ def is_job_approved(db_path: Path, job_id: int, *, expected_hash: str = "") -> b
         return True
 
 
+def sanitize_endpoint_url(url: str) -> str:
+    """Strip secret query parameters (api_key, token, key, secret, password, auth) from endpoint URLs."""
+    raw = (url or "").strip()
+    if not raw or "?" not in raw:
+        return raw
+    import urllib.parse
+
+    parsed = urllib.parse.urlparse(raw)
+    secret_keys = {"api_key", "apikey", "token", "access_token", "key", "secret", "password", "auth"}
+    qs = [
+        (k, "<REDACTED>" if k.lower() in secret_keys else v)
+        for k, v in urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+    ]
+    return urllib.parse.urlunparse(
+        (parsed.scheme, parsed.netloc, parsed.path, parsed.params, urllib.parse.urlencode(qs), "")
+    )
+
+
 def record_discovery_run(
     db_path: Path,
     *,
@@ -1694,16 +1962,43 @@ def record_discovery_run(
     errors_count: int = 0,
     error_sample: str = "",
     duration_sec: float = 0.0,
+    run_id: str = "",
+    source: str = "",
+    outcome: str = "",
+    error_category: str = "",
+    retryable: bool = False,
+    raw_fetched: int = 0,
+    parsed_count: int = 0,
+    prefiltered_count: int = 0,
+    blocklist_matches: int = 0,
+    filtered_reasons_json: str = "{}",
+    inserted_count: int = 0,
+    new_companies_count: int = 0,
+    started_at: str = "",
+    finished_at: str = "",
 ) -> None:
     now = _ist_now()
+    eff_outcome = (outcome or "").strip().upper()
+    if not eff_outcome:
+        if errors_count > 0 and listings_discovered == 0:
+            eff_outcome = "FAILED"
+        elif errors_count > 0 and listings_discovered > 0:
+            eff_outcome = "PARTIAL"
+        elif listings_discovered == 0:
+            eff_outcome = "EMPTY"
+        else:
+            eff_outcome = "SUCCESS"
     with get_conn(db_path) as conn:
         conn.execute(
             """
             INSERT INTO discovery_runs (
                 provider, companies_scanned, listings_discovered, details_fetched,
                 active_verified, flutter_verified, fresher_count, india_remote_count,
-                duplicates, filtered_irrelevant, errors_count, error_sample, duration_sec, recorded_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                duplicates, filtered_irrelevant, errors_count, error_sample, duration_sec, recorded_at,
+                run_id, source, outcome, error_category, retryable, raw_fetched, parsed_count,
+                prefiltered_count, blocklist_matches, filtered_reasons_json, inserted_count,
+                new_companies_count, started_at, finished_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 provider.strip(),
@@ -1720,8 +2015,174 @@ def record_discovery_run(
                 (error_sample or "")[:400],
                 round(float(duration_sec), 2),
                 now,
+                run_id.strip(),
+                (source or provider).strip(),
+                eff_outcome,
+                error_category.strip(),
+                1 if retryable else 0,
+                int(raw_fetched),
+                int(parsed_count),
+                int(prefiltered_count),
+                int(blocklist_matches),
+                filtered_reasons_json or "{}",
+                int(inserted_count),
+                int(new_companies_count),
+                started_at or now,
+                finished_at or now,
             ),
         )
+
+
+def record_discovery_query_run(
+    db_path: Path,
+    *,
+    run_id: str = "",
+    query_id: str = "",
+    provider: str,
+    source: str = "",
+    role_term: str = "",
+    location_term: str = "",
+    endpoint_url: str = "",
+    pages_requested: int = 0,
+    pages_fetched: int = 0,
+    started_at: str = "",
+    finished_at: str = "",
+    duration_sec: float = 0.0,
+    outcome: str = "EMPTY",
+    error_category: str = "",
+    retryable: bool = False,
+    raw_listings: int = 0,
+    parsed_listings: int = 0,
+    prefiltered_listings: int = 0,
+    duplicate_listings: int = 0,
+    blocklist_matches: int = 0,
+    filtered_reasons_json: str = "{}",
+    inserted_jobs: int = 0,
+    new_companies: int = 0,
+    stop_reason: str = "",
+) -> None:
+    now = _ist_now()
+    with get_conn(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO discovery_query_runs (
+                run_id, query_id, provider, source, role_term, location_term, endpoint_url,
+                pages_requested, pages_fetched, started_at, finished_at, duration_sec,
+                outcome, error_category, retryable, raw_listings, parsed_listings,
+                prefiltered_listings, duplicate_listings, blocklist_matches,
+                filtered_reasons_json, inserted_jobs, new_companies, recorded_at, stop_reason
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                run_id.strip(),
+                query_id.strip(),
+                provider.strip(),
+                (source or provider).strip(),
+                role_term.strip(),
+                location_term.strip(),
+                sanitize_endpoint_url(endpoint_url),
+                int(pages_requested),
+                int(pages_fetched),
+                started_at or now,
+                finished_at or now,
+                round(float(duration_sec), 3),
+                outcome.strip().upper(),
+                error_category.strip(),
+                1 if retryable else 0,
+                int(raw_listings),
+                int(parsed_listings),
+                int(prefiltered_listings),
+                int(duplicate_listings),
+                int(blocklist_matches),
+                filtered_reasons_json or "{}",
+                int(inserted_jobs),
+                int(new_companies),
+                now,
+                stop_reason.strip(),
+            ),
+        )
+
+
+def explain_discovery_run(db_path: Path, *, run_id: str = "") -> dict[str, Any]:
+    """Summarize why a discovery run produced or failed to produce new jobs.
+
+    Stage counts are NOT an exact partition because a listing can pass through multiple stages.
+    Distinguishes: empty source, all-already-known, filtered, provider failure, and disabled.
+    """
+    if not db_path.exists():
+        return {"run_id": run_id, "providers": [], "note": "Database not found"}
+    with get_conn(db_path) as conn:
+        if not run_id:
+            row = conn.execute(
+                "SELECT run_id FROM discovery_runs WHERE run_id != '' ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            run_id = str(row["run_id"]) if row else ""
+        if run_id:
+            rows = conn.execute(
+                "SELECT * FROM discovery_runs WHERE run_id = ? ORDER BY id ASC",
+                (run_id,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM discovery_runs ORDER BY id DESC LIMIT 10"
+            ).fetchall()
+
+    providers_out: list[dict[str, Any]] = []
+    totals = {
+        "fetched": 0,
+        "already_known": 0,
+        "filtered": 0,
+        "inserted": 0,
+        "errors": 0,
+    }
+    for r in rows:
+        d = dict(r)
+        fetched = int(d.get("raw_fetched") or d.get("listings_discovered") or 0)
+        known = int(d.get("duplicates") or 0) + int(d.get("blocklist_matches") or 0)
+        filtered = int(d.get("filtered_irrelevant") or 0) + int(d.get("prefiltered_count") or 0)
+        inserted = int(d.get("inserted_count") or 0)
+        errors = int(d.get("errors_count") or 0)
+        outcome = str(d.get("outcome") or "EMPTY").upper()
+
+        if outcome == "DISABLED":
+            zero_reason = "Provider disabled / credentials unconfigured"
+        elif outcome in ("FAILED", "RATE_LIMITED", "BLOCKED"):
+            zero_reason = f"Provider/configuration failure ({outcome}: {d.get('error_category') or d.get('error_sample') or 'error'})"
+        elif inserted > 0:
+            zero_reason = f"Produced {inserted} new job(s)"
+        elif fetched == 0 and known == 0:
+            zero_reason = "No results returned by source"
+        elif known > 0 and filtered == 0:
+            zero_reason = "Results returned but all already known (duplicates/blocklist)"
+        elif filtered > 0 and known == 0:
+            zero_reason = "Results returned but all filtered (irrelevant/senior/closed/stale)"
+        else:
+            zero_reason = "Results returned but all already known or filtered"
+
+        totals["fetched"] += fetched
+        totals["already_known"] += known
+        totals["filtered"] += filtered
+        totals["inserted"] += inserted
+        totals["errors"] += errors
+        providers_out.append(
+            {
+                "provider": d["provider"],
+                "outcome": outcome,
+                "fetched": fetched,
+                "already_known": known,
+                "filtered": filtered,
+                "inserted": inserted,
+                "errors": errors,
+                "zero_reason": zero_reason,
+                "filtered_reasons": d.get("filtered_reasons_json") or "{}",
+            }
+        )
+    return {
+        "run_id": run_id,
+        "note": "Stage counts are overlapping pipeline checkpoints, not a strict partition.",
+        "totals": totals,
+        "providers": providers_out,
+    }
 
 
 def get_discovery_health(db_path: Path) -> dict[str, Any]:
@@ -1904,3 +2365,118 @@ def export_manual_queues(db_path: Path, exports_dir: Path) -> tuple[Path, Path]:
         writer.writerows(email_rows)
 
     return manual_queue_path, manual_emails_path
+
+
+VALID_PROVENANCE_TYPES = frozenset({
+    "SYSTEM_EMAIL_SEND_CONFIRMED",
+    "SYSTEM_FORM_SUBMISSION_CONFIRMED",
+    "LEGACY_STATUS_UNVERIFIED",
+    "MANUAL_USER_CONFIRMED",
+    "BOUNCED",
+    "CANCELLED_OR_STALE",
+})
+
+
+def record_application_event(
+    db_path: Path,
+    *,
+    job_id: int,
+    event_type: str,
+    channel: str = "",
+    target: str = "",
+    approval_request_id: int | None = None,
+    content_hash: str = "",
+    applied_at: str | None = None,
+    evidence: str = "",
+) -> int:
+    """Append an application provenance event; sets jobs.applied_at immutably only on confirmed application."""
+    etype = event_type.strip().upper()
+    if etype not in VALID_PROVENANCE_TYPES:
+        raise ValueError(f"Invalid application provenance event_type: {event_type}")
+    now = _ist_now()
+    eff_applied = (applied_at or "").strip() or None
+    with get_conn(db_path) as conn:
+        existing = conn.execute(
+            """
+            SELECT id FROM application_events
+            WHERE job_id = ? AND event_type = ? AND channel = ? AND target = ? AND content_hash = ?
+            LIMIT 1
+            """,
+            (int(job_id), etype, channel.strip(), target.strip(), content_hash.strip()),
+        ).fetchone()
+        if existing is not None:
+            return int(existing["id"])
+        cur = conn.execute(
+            """
+            INSERT INTO application_events (
+                job_id, event_type, channel, target, approval_request_id,
+                content_hash, applied_at, evidence, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                int(job_id),
+                etype,
+                channel.strip(),
+                target.strip(),
+                approval_request_id,
+                content_hash.strip(),
+                eff_applied,
+                evidence.strip(),
+                now,
+            ),
+        )
+        if etype in ("SYSTEM_EMAIL_SEND_CONFIRMED", "SYSTEM_FORM_SUBMISSION_CONFIRMED", "MANUAL_USER_CONFIRMED") and eff_applied:
+            conn.execute(
+                "UPDATE jobs SET applied_at = ? WHERE id = ? AND (applied_at IS NULL OR TRIM(applied_at) = '')",
+                (eff_applied, int(job_id)),
+            )
+        return int(cur.lastrowid)
+
+
+def audit_historical_provenance(db_path: Path) -> dict[str, Any]:
+    """Read-only provenance classification of existing jobs without mutating statuses or fabricating dates."""
+    counts: dict[str, int] = {
+        "SYSTEM_EMAIL_SEND_CONFIRMED": 0,
+        "SYSTEM_FORM_SUBMISSION_CONFIRMED": 0,
+        "LEGACY_STATUS_UNVERIFIED": 0,
+        "MANUAL_USER_CONFIRMED": 0,
+        "BOUNCED": 0,
+        "CANCELLED_OR_STALE": 0,
+    }
+    conflicts: list[dict[str, Any]] = []
+    if not db_path.exists():
+        return {"counts": counts, "conflicts": conflicts}
+    with get_conn(db_path) as conn:
+        rows = conn.execute(
+            """
+            SELECT j.id, j.company, j.status, j.hr_email, j.email_send_allowed, j.applied_at,
+                   (SELECT COUNT(*) FROM approval_requests a WHERE a.job_id = j.id AND a.status = 'EXECUTED') AS exec_cnt,
+                   (SELECT COUNT(*) FROM approval_requests a WHERE a.job_id = j.id AND a.status IN ('APPROVED', 'PENDING')) AS open_app_cnt
+            FROM jobs j
+            WHERE j.status IN ('APPLIED_EMAIL', 'APPLIED_FORM', 'BOUNCED', 'REPLIED', 'INTERVIEW', 'CANCELLED', 'REJECTED')
+            ORDER BY j.id ASC
+            """
+        ).fetchall()
+        for r in rows:
+            st = str(r["status"])
+            if st == "BOUNCED":
+                counts["BOUNCED"] += 1
+            elif st in ("CANCELLED", "REJECTED"):
+                counts["CANCELLED_OR_STALE"] += 1
+            elif st in ("APPLIED_EMAIL", "APPLIED_FORM", "REPLIED", "INTERVIEW"):
+                counts["LEGACY_STATUS_UNVERIFIED"] += 1
+                if int(r["open_app_cnt"] or 0) > 0:
+                    conflicts.append({
+                        "job_id": int(r["id"]),
+                        "company": str(r["company"] or ""),
+                        "status": st,
+                        "reason": "Applied/terminal status coexists with open APPROVED/PENDING approval_request",
+                    })
+                if st == "APPLIED_EMAIL" and not int(r["email_send_allowed"] or 0):
+                    conflicts.append({
+                        "job_id": int(r["id"]),
+                        "company": str(r["company"] or ""),
+                        "status": st,
+                        "reason": "APPLIED_EMAIL without email_send_allowed=1 (historical unverified send)",
+                    })
+    return {"counts": counts, "conflicts": conflicts}

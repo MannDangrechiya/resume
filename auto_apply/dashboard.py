@@ -714,7 +714,7 @@ def _load_db_data(db_path: Path, proofs_dir: Path, resume_root: Path | None = No
                         "SELECT LOWER(company_domain) AS dom, COUNT(*) AS cnt FROM jobs WHERE verification_status = 'VERIFIED_ACTIVE' AND company_domain != '' GROUP BY LOWER(company_domain)"
                     ).fetchall():
                         active_by_dom[str(r["dom"])] = int(r["cnt"])
-                for r in conn.execute("SELECT * FROM companies ORDER BY verified DESC, last_checked_at DESC, id ASC").fetchall():
+                for r in conn.execute("SELECT * FROM companies ORDER BY verified DESC, COALESCE(first_discovered_at, last_checked_at) DESC, id DESC").fetchall():
                     cd = dict(r)
                     dom = str(cd.get("company_domain") or "").lower()
                     cd["active_jobs_count"] = active_by_dom.get(dom, 0)
@@ -742,16 +742,28 @@ def _load_db_data(db_path: Path, proofs_dir: Path, resume_root: Path | None = No
                     qa_text = str(row.get("qa_notes") or "").strip()
                     disp_ist, date_key = _parse_to_ist(row.get("updated_at") or row.get("created_at"))
 
-                    row_for_city = {
-                        "company": company,
-                        "role": role,
-                        "url": url,
-                        "hr_email": hr_email,
-                        "qa_notes": qa_text,
-                        "error": err_text,
-                    }
-                    city = _infer_city(row_for_city)
-                    tier_val = _compute_priority_tier(city, source)
+                    from job_verifier import classify_location_and_tier
+
+                    city, tier_val, _ = classify_location_and_tier(
+                        job_location=str(row.get("job_location") or ""),
+                        workplace_type=str(row.get("workplace_type") or ""),
+                        india_remote_eligible=str(row.get("india_remote_eligible") or "UNKNOWN"),
+                        company=company,
+                        role=role,
+                        url=url,
+                        source=source,
+                        hr_email=hr_email,
+                    )
+                    stored_tier = row.get("priority_tier")
+                    if not str(row.get("job_location") or "").strip() and stored_tier in (1, 2, 3):
+                        tier_val = int(stored_tier)
+                    disc_score = row.get("discovery_score")
+                    tail_score = row.get("tailor_score")
+                    compat_score = (
+                        tail_score
+                        if tail_score is not None
+                        else (disc_score if disc_score is not None else row.get("match_score"))
+                    )
                     status_val = str(row.get("status") or "DISCOVERED").strip()
                     is_bounced = (status_val == "BOUNCED") or (bool(hr_email) and hr_email.lower() in invalid_set)
 
@@ -779,7 +791,9 @@ def _load_db_data(db_path: Path, proofs_dir: Path, resume_root: Path | None = No
                             "hr_email": hr_email,
                             "email_flag": _email_flag(hr_email),
                             "url": url,
-                            "match_score": row.get("match_score"),
+                            "match_score": compat_score,
+                            "discovery_score": disc_score,
+                            "tailor_score": tail_score,
                             "match_category": str(row.get("match_category") or ""),
                             "match_explanation": str(row.get("match_explanation") or ""),
                             "verification_status": str(row.get("verification_status") or ""),
@@ -851,22 +865,18 @@ def _load_db_data(db_path: Path, proofs_dir: Path, resume_root: Path | None = No
             if company:
                 seen_company_role.add(cr_key)
 
+            from job_verifier import classify_location_and_tier
+
             hr_email = str(lr.get("hr_email") or "").strip()
             disp_ist, date_key = _parse_to_ist(lr.get("raw_ts"))
-            city = _infer_city(
-                {
-                    "company": company,
-                    "role": role,
-                    "url": url,
-                    "hr_email": hr_email,
-                    "location": lr.get("location", ""),
-                }
-            )
-            tier_val = _compute_priority_tier(
-                city,
-                str(lr.get("source") or ""),
-                location_hint=str(lr.get("location") or ""),
-                work_mode=str(lr.get("work_mode") or ""),
+            city, tier_val, _ = classify_location_and_tier(
+                job_location=str(lr.get("location") or ""),
+                workplace_type=str(lr.get("work_mode") or ""),
+                company=company,
+                role=role,
+                url=url,
+                source=str(lr.get("source") or ""),
+                hr_email=hr_email,
             )
             is_bounced = bool(hr_email) and hr_email.lower() in invalid_set
 
@@ -890,6 +900,8 @@ def _load_db_data(db_path: Path, proofs_dir: Path, resume_root: Path | None = No
                     "email_flag": _email_flag(hr_email),
                     "url": url,
                     "match_score": None,
+                    "discovery_score": None,
+                    "tailor_score": None,
                     "reason": str(lr.get("reason") or ""),
                     "is_bounced": is_bounced,
                     "proof": "",
@@ -3073,7 +3085,7 @@ def _render_html(payload: dict[str, Any]) -> str:
           const qB = appB ? 1 : 0;
           if (qB !== qA) return qB - qA;
           if ((a.priority_tier || 3) !== (b.priority_tier || 3)) return (a.priority_tier || 3) - (b.priority_tier || 3);
-          return (b.match_score || 0) - (a.match_score || 0) || (b.id - a.id);
+          return (b.discovery_score ?? b.match_score ?? 0) - (a.discovery_score ?? a.match_score ?? 0) || (b.id - a.id);
         }});
         const sumEl = document.getElementById("urg-summary");
         if (sumEl) sumEl.textContent = `Showing ${{list.length}} urgent opportunities (0-2 yrs prioritized; review before approving)`;
@@ -3102,7 +3114,7 @@ def _render_html(payload: dict[str, Any]) -> str:
             <td>${{esc46(j.source || "—")}}</td>
             <td>${{origLink}}</td>
             <td>${{directHtml || "—"}}</td>
-            <td><strong>${{esc46(j.match_score ?? "—")}}</strong><div class="muted" style="font-size:11px;">${{esc46(j.match_category || "—")}}</div></td>
+            <td><strong>${{esc46(j.tailor_score != null ? `${{j.tailor_score}}/10` : (j.discovery_score != null ? `${{j.discovery_score}}/100` : (j.match_score ?? "—")))}}</strong><div class="muted" style="font-size:11px;">${{esc46(j.match_category || "—")}}${{j.discovery_score != null && j.tailor_score != null ? ` · Disc:${{j.discovery_score}}` : ""}}</div></td>
             <td><span class="tag">${{esc46(j.verification_status || "—")}}</span><div class="muted" style="font-size:11px;">${{esc46((j.verification_reason || "").slice(0, 55))}}</div></td>
             <td style="font-size:11px;">${{resStat}}</td>
             <td style="font-size:11px;">${{clStat}}</td>
@@ -3191,7 +3203,7 @@ def _render_html(payload: dict[str, Any]) -> str:
             <td><strong>${{esc46(job.company || "—")}}</strong><div class="muted" style="font-size:11px;">${{esc46(job.role || "—")}}</div><div class="muted" style="font-size:11px;">${{esc46(job.job_location || job.city || "—")}}</div></td>
             <td><span class="tag">${{esc46(a.channel)}}</span><div style="font-size:11px;word-break:break-all;">${{esc46(a.target)}}</div>${{job.url ? `<a href="${{esc46(job.url)}}" target="_blank" rel="noopener" style="font-size:11px;">Job URL</a>` : ""}}</td>
             <td style="max-width:340px;"><div style="font-weight:600;font-size:12px;">${{esc46(a.subject || "(Form Pitch)")}}</div><div class="muted" style="font-size:11px;white-space:pre-wrap;">${{esc46((a.preview_text || "").slice(0, 180))}}</div>${{clSnippet ? `<div class="muted" style="font-size:11px;margin-top:4px;"><strong>Cover Letter:</strong> ${{esc46(clSnippet)}}...</div>` : ""}}<div class="muted" style="font-size:11px;"><strong>Resume:</strong> ${{esc46(resName)}}</div></td>
-            <td><div>Score: ${{esc46(job.match_score ?? "—")}} | Exp: ${{esc46(job.experience_req || "UNKNOWN")}}</div><div class="muted" style="font-size:11px;">${{esc46(job.verification_status || "—")}}: ${{esc46((job.verification_reason || "").slice(0, 60))}}</div></td>
+            <td><div>Tailor: ${{esc46(job.tailor_score != null ? `${{job.tailor_score}}/10` : "—")}} | Disc: ${{esc46(job.discovery_score != null ? `${{job.discovery_score}}/100` : "—")}} | Exp: ${{esc46(job.experience_req || "UNKNOWN")}}</div><div class="muted" style="font-size:11px;">${{esc46(job.verification_status || "—")}}: ${{esc46((job.verification_reason || "").slice(0, 60))}}</div></td>
             <td><span class="tag">${{esc46(a.status)}}</span><div class="muted" style="font-size:10px;">${{esc46((a.created_at || "").slice(0,16))}}</div></td>
             <td style="display:flex;gap:4px;flex-wrap:wrap;">${{btns}}</td>
           </tr>`;
@@ -3259,7 +3271,7 @@ def _render_html(payload: dict[str, Any]) -> str:
       </tr>`).join("") || `<tr><td colspan="6" class="muted">No Gmail tracking events synced yet.</td></tr>`;
 
       const compBody = document.getElementById("p46-companies-tbody");
-      compBody.innerHTML = companies.slice(0, 400).map(c => `<tr>
+      compBody.innerHTML = companies.map(c => `<tr>
         <td><strong>${{esc46(c.name || c.company_domain)}}</strong><div class="muted" style="font-size:11px;">${{esc46(c.company_domain)}}</div></td>
         <td>${{c.official_url ? `<a href="${{esc46(c.official_url)}}" target="_blank" rel="noopener">Site</a>` : "—"}}</td>
         <td>${{c.career_url ? `<a href="${{esc46(c.career_url)}}" target="_blank" rel="noopener">Careers</a>` : "—"}}</td>
@@ -3306,7 +3318,7 @@ def _render_html(payload: dict[str, Any]) -> str:
         document.getElementById("p46-modal-body").innerHTML = `
           <p><strong>Location:</strong> ${{esc46(item.job_location || item.city || "—")}} | <strong>India Remote:</strong> ${{esc46(item.india_remote_eligible || "UNKNOWN")}} | <strong>Experience:</strong> ${{esc46(item.experience_req || "UNKNOWN")}}</p>
           <p><strong>Verification:</strong> ${{esc46(item.verification_status || "—")}} — ${{esc46(item.verification_reason || "")}}</p>
-          <p><strong>Match:</strong> ${{esc46(item.match_category || "—")}} (${{esc46(item.match_score ?? "—")}}) — ${{esc46(item.match_explanation || "")}}</p>
+          <p><strong>Match:</strong> ${{esc46(item.match_category || "—")}} (Disc: ${{esc46(item.discovery_score ?? "—")}}/100, Tailor: ${{esc46(item.tailor_score ?? "—")}}/10) — ${{esc46(item.match_explanation || "")}}</p>
           <p><strong>Links (read-only):</strong> ${{links || "—"}}</p>
           <p><strong>Discovery Sources:</strong> ${{esc46((item.discovery_sources || []).join("; ") || item.source || "—")}}</p>
           <p><strong>Last Checked:</strong> ${{esc46(item.last_checked_at || item.date_ist || "—")}}</p>
@@ -3343,7 +3355,7 @@ def _render_html(payload: dict[str, Any]) -> str:
           <td>${{esc46(j.ats_provider || "—")}}</td>
           <td>${{esc46(j.experience_req || "UNKNOWN")}}</td>
           <td>${{esc46(j.verification_status || "—")}}</td>
-          <td>${{esc46(j.match_category || "—")}} ${{j.match_score != null ? `(${{j.match_score}})` : ""}}</td>
+          <td>${{esc46(j.match_category || "—")}} ${{j.discovery_score != null ? `(D:${{j.discovery_score}})` : (j.match_score != null ? `(${{j.match_score}})` : "")}}</td>
           <td><button type="button" class="btn p46-open-detail" data-id="${{j.id}}">View Details</button></td>
         </tr>`).join("") || `<tr><td colspan="8" class="muted">No matching jobs.</td></tr>`;
         tbody.querySelectorAll(".p46-open-detail").forEach(btn => btn.addEventListener("click", () => openP46DetailModal(btn.dataset.id)));

@@ -123,6 +123,8 @@ class GoogleJobsProvider(BaseDiscoveryProvider):
         key = self._resolve_api_key()
         if not key:
             logger.info("GoogleJobsProvider skipped: SERPAPI_KEY / GOOGLE_JOBS_API_KEY not configured.")
+            stats.outcome = "DISABLED"
+            stats.error_category = "MISSING_CREDENTIALS"
             return [], stats
 
         owns_client = client is None

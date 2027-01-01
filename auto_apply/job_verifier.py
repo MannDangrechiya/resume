@@ -201,6 +201,99 @@ def evaluate_location_eligibility(
     return False, "NON_ELIGIBLE", "NO", min_dist
 
 
+_TIER_1_CITY_RE = re.compile(
+    r"\b(ahmedabad|amdavad|gandhinagar|gift\s*city|sg\s*highway|navrangpura|prahlad\s*nagar|sanand|kalol)\b",
+    re.IGNORECASE,
+)
+_TIER_2_GUJARAT_RE = re.compile(
+    r"\b(surat|vadodara|baroda|rajkot|gujarat)\b",
+    re.IGNORECASE,
+)
+_OTHER_INDIA_CITY_RE = re.compile(
+    r"\b(bengaluru|bangalore|blr|mumbai|navi\s*mumbai|thane|pune|hyderabad|chennai|noida|gurgaon|gurugram|delhi|ncr|indore|jaipur|kolkata|kochi|chandigarh|mohali|coimbatore|nagpur|lucknow)\b",
+    re.IGNORECASE,
+)
+
+
+def classify_location_and_tier(
+    *,
+    job_location: str = "",
+    workplace_type: str = "",
+    india_remote_eligible: str = "UNKNOWN",
+    description: str = "",
+    company: str = "",
+    role: str = "",
+    url: str = "",
+    source: str = "",
+    hr_email: str = "",
+    config: dict[str, Any] | None = None,
+) -> tuple[str, int, str]:
+    """Single source of truth for (display_city, priority_tier, india_remote_eligible).
+
+    Prioritizes structured `job_location`, `workplace_type`, and `india_remote_eligible`
+    before falling back to `company` / `role` / `url` / `hr_email` (never `qa_notes` or `error`).
+    """
+    loc_clean = (job_location or "").strip()
+    wp_clean = (workplace_type or "").strip()
+    ir_clean = (india_remote_eligible or "UNKNOWN").strip().upper()
+    if ir_clean not in ("YES", "NO", "UNKNOWN"):
+        ir_clean = "UNKNOWN"
+
+    # 1. Structured job_location takes absolute precedence over other fields
+    if loc_clean:
+        if _TIER_1_CITY_RE.search(loc_clean):
+            loc_ok, loc_class, det_ir, _ = evaluate_location_eligibility(loc_clean, wp_clean, description, config=config)
+            final_ir = ir_clean if ir_clean != "UNKNOWN" else det_ir
+            city = "Gandhinagar" if re.search(r"\b(gandhinagar|gift\s*city|kalol)\b", loc_clean, re.I) else "Ahmedabad"
+            return city, 1, final_ir
+
+        loc_ok, loc_class, det_ir, _ = evaluate_location_eligibility(loc_clean, wp_clean, description, config=config)
+        final_ir = ir_clean if ir_clean != "UNKNOWN" else det_ir
+
+        if loc_class == "NEARBY_AHMEDABAD":
+            city = "Gandhinagar" if re.search(r"\b(gandhinagar|gift\s*city)\b", loc_clean, re.I) else "Ahmedabad"
+            return city, 1, final_ir
+        if final_ir == "YES" or (loc_class == "INDIA_REMOTE" and loc_ok):
+            return "Remote (India)", 2, "YES"
+        if final_ir == "NO" and (wp_clean.lower() == "remote" or REMOTE_RE.search(loc_clean)):
+            return "Remote (Non-India)", 3, "NO"
+        if _TIER_2_GUJARAT_RE.search(loc_clean):
+            return loc_clean.split(",")[0].strip().title(), 2, final_ir
+        if _OTHER_INDIA_CITY_RE.search(loc_clean):
+            m = _OTHER_INDIA_CITY_RE.search(loc_clean)
+            return (m.group(1).title() if m else loc_clean), 3, final_ir
+        if wp_clean.lower() == "remote" or REMOTE_RE.search(loc_clean):
+            return "Remote/Unknown", (2 if final_ir == "YES" else 3), final_ir
+        return loc_clean.split(",")[0].strip(), 3, final_ir
+
+    # 2. Explicit workplace_type / india_remote_eligible when job_location is empty
+    if ir_clean == "YES":
+        return "Remote (India)", 2, "YES"
+    if ir_clean == "NO" and wp_clean.lower() == "remote":
+        return "Remote (Non-India)", 3, "NO"
+
+    # 3. Fallback for legacy rows without structured job_location (never uses qa_notes or error)
+    low_url = (url or "").lower()
+    if "simplyhired." in low_url and "/search" in low_url:
+        haystack = company or ""
+    else:
+        netloc = urllib.parse.urlparse(url).netloc if "://" in (url or "") else ""
+        haystack = " ".join(x for x in (company, role, hr_email, netloc) if x)
+
+    if _TIER_1_CITY_RE.search(haystack):
+        city = "Gandhinagar" if re.search(r"\b(gandhinagar|gift\s*city)\b", haystack, re.I) else "Ahmedabad"
+        return city, 1, ir_clean
+    if _TIER_2_GUJARAT_RE.search(haystack):
+        m = _TIER_2_GUJARAT_RE.search(haystack)
+        return (m.group(1).title() if m else "Gujarat"), 2, ir_clean
+    if _OTHER_INDIA_CITY_RE.search(haystack) or source == "companies_xlsx":
+        m = _OTHER_INDIA_CITY_RE.search(haystack)
+        return (m.group(1).title() if m else "India/Other"), 3, ir_clean
+    if REMOTE_RE.search(haystack) or wp_clean.lower() == "remote":
+        return "Remote/Unknown", 2, ir_clean
+    return "Remote/Unknown", 2, ir_clean
+
+
 def classify_flutter_relevance(title: str, description: str = "") -> tuple[str, str]:
     """Return (relevance_tag, reason).
 

@@ -74,8 +74,15 @@ APPLIED_RE = re.compile(
     re.IGNORECASE,
 )
 INTERVIEW_RE = re.compile(
-    r"(interview (invitation|invite|scheduled|request)|shortlisted|next round|assessment invite|"
-    r"schedule (a|an|your) (call|interview))",
+    r"(interview (invitation|invite|scheduled|request|round|slot)|"
+    r"schedule (a|an|your) (call|interview)|would like to schedule.*interview|"
+    r"shortlisted for (the )?(next round|interview))",
+    re.IGNORECASE,
+)
+NEWSLETTER_OR_ALERT_RE = re.compile(
+    r"(job alert|daily digest|weekly digest|newsletter|unsubscribe|"
+    r"interview tips|interview questions|prepare for your interview|"
+    r"top \d+ .*interview|jobs you might like|recommended jobs)",
     re.IGNORECASE,
 )
 REJECTED_RE = re.compile(
@@ -144,12 +151,14 @@ def classify_gmail_event(*, sender: str, subject: str, body: str, is_sent_folder
     blob = f"{sender}\n{subject}\n{body}"
     if BOUNCE_EVENT_RE.search(blob):
         return "BOUNCED"
+    if is_sent_folder:
+        return "SENT"
+    if NEWSLETTER_OR_ALERT_RE.search(blob):
+        return "UNKNOWN"
     if INTERVIEW_RE.search(blob):
         return "INTERVIEW"
     if REJECTED_RE.search(blob):
         return "REJECTED"
-    if is_sent_folder:
-        return "SENT"
     if APPLIED_RE.search(blob):
         return "DELIVERY_CONFIRMED"
     if RECRUITER_REPLY_RE.search(blob):
@@ -306,12 +315,15 @@ def sync_gmail_events(
 
         new_status = status_map.get(event_type)
         if job_id is not None and new_status:
+            from followup_scheduler import cancel_pending_follow_ups
+
             update_job(
                 settings.db_path,
                 job_id,
                 status=new_status,
                 qa_notes=f"Gmail event ({event_type}, matched by {matched_by}): {subject[:80]}",
             )
+            cancel_pending_follow_ups(settings.db_path, job_id, reason=f"Gmail event: {event_type}")
             summary["updated_status"] += 1
 
     return summary

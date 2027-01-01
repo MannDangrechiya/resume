@@ -7,7 +7,7 @@ from pathlib import Path
 
 from config import Settings
 from dashboard import generate_dashboard
-from db import IST, count_applied_today, count_invalid_emails, export_manual_queues, init_db, is_low_value_listing, record_run, update_job
+from db import IST, count_applied_today, count_invalid_emails, explain_discovery_run, export_manual_queues, init_db, is_low_value_listing, record_run, update_job
 from discover import is_non_application_url, is_senior_role
 from mailer import check_bounces, send_summary_email
 from tailor import build_verified_application_answers, generate_cover_letter_pdf, generate_cover_letter_text
@@ -69,14 +69,30 @@ class ManagerAgent:
             f"- Manual Review Emails CSV: {manual_emails_csv}",
             "",
             "## Processed Jobs",
-            "| ID | Tier | Family | Company | Role | Score | Status | QA Notes / Target |",
-            "|---:|---:|---|---|---|---:|---|---|",
+            "| ID | Tier | Family | Company | Role | Tailor | Disc | Status | QA Notes / Target |",
+            "|---:|---:|---|---|---|---:|---:|---|---|",
         ]
         for r in rows:
             note = r.get("qa_notes") or r.get("hr_email") or r.get("url")
+            t_score = r.get("tailor_score")
+            d_score = r.get("discovery_score")
             lines.append(
-                f"| {r['id']} | {r.get('tier', 2)} | {r.get('family', 'flutter')} | {r.get('company', '')} | {r.get('role', '')} | {r.get('score', '-')} | {r['status']} | {note} |"
+                f"| {r['id']} | {r.get('tier', 2)} | {r.get('family', 'flutter')} | {r.get('company', '')} | {r.get('role', '')} | {t_score if t_score is not None else '-'} | {d_score if d_score is not None else '-'} | {r['status']} | {note} |"
             )
+        expl = explain_discovery_run(self.settings.db_path)
+        if expl.get("providers"):
+            lines.extend([
+                "",
+                "## Discovery Run Explanation",
+                f"_{expl.get('note', '')}_",
+                "",
+                "| Provider | Outcome | Fetched | Already Known | Filtered | Inserted | Errors | Explanation |",
+                "|---|---|---:|---:|---:|---:|---:|---|",
+            ])
+            for p in expl["providers"]:
+                lines.append(
+                    f"| {p['provider']} | {p['outcome']} | {p['fetched']} | {p['already_known']} | {p['filtered']} | {p['inserted']} | {p['errors']} | {p['zero_reason']} |"
+                )
         report_path.write_text("\n".join(lines), encoding="utf-8")
         return report_path
 
@@ -171,7 +187,24 @@ class ManagerAgent:
                     reason = "Verified non-Flutter / irrelevant job excluded before preparation"
                     update_job(self.settings.db_path, job.id, status="SKIPPED", error=reason)
                     processed_rows.append(
-                        {"id": job.id, "tier": job.priority_tier, "family": job.role_family, "company": job.company, "role": job.role, "url": job.url, "hr_email": effective_hr_email, "score": "-", "status": "SKIPPED", "qa_notes": reason}
+                        {"id": job.id, "tier": job.priority_tier, "family": job.role_family, "company": job.company, "role": job.role, "url": job.url, "hr_email": effective_hr_email, "tailor_score": job.tailor_score, "discovery_score": job.discovery_score, "status": "SKIPPED", "qa_notes": reason}
+                    )
+                    continue
+
+                # Configurable auto-processing policy gate: defer Tier-3 / unverified remote before Gemini & quota
+                is_eligible_tier = int(job.priority_tier) in self.settings.auto_process_tiers
+                is_eligible_remote = (
+                    self.settings.auto_process_india_remote
+                    and str(job.india_remote_eligible or "").upper() == "YES"
+                    and int(job.priority_tier) in (1, 2)
+                )
+                if not (is_eligible_tier or is_eligible_remote):
+                    logger.info(
+                        "Deferring job %s (%s, tier=%s, india_remote=%s) per auto-process policy",
+                        job.id,
+                        job.company,
+                        job.priority_tier,
+                        job.india_remote_eligible,
                     )
                     continue
 
@@ -188,10 +221,11 @@ class ManagerAgent:
                         job.id,
                         status="SKIPPED",
                         match_score=draft.match_score,
+                        tailor_score=draft.match_score,
                         error=draft.skip_reason or "Low match score",
                     )
                     processed_rows.append(
-                        {"id": job.id, "tier": job.priority_tier, "family": job.role_family, "company": job.company, "role": job.role, "url": job.url, "hr_email": effective_hr_email, "score": draft.match_score, "status": "SKIPPED"}
+                        {"id": job.id, "tier": job.priority_tier, "family": job.role_family, "company": job.company, "role": job.role, "url": job.url, "hr_email": effective_hr_email, "tailor_score": draft.match_score, "discovery_score": job.discovery_score, "status": "SKIPPED"}
                     )
                     continue
 
@@ -201,6 +235,10 @@ class ManagerAgent:
                     hr_email=effective_hr_email,
                     draft=draft,
                     resume_text=self.tailor.resume_text,
+                    role=job.role,
+                    job_location=job.job_location,
+                    ats_provider=job.ats_provider,
+                    ats_job_id=job.ats_job_id,
                 )
 
                 if not qa_res.approved and qa_res.severity != "HIGH":
@@ -218,6 +256,10 @@ class ManagerAgent:
                         hr_email=effective_hr_email,
                         draft=draft,
                         resume_text=self.tailor.resume_text,
+                        role=job.role,
+                        job_location=job.job_location,
+                        ats_provider=job.ats_provider,
+                        ats_job_id=job.ats_job_id,
                     )
 
                 if not qa_res.approved:
@@ -229,12 +271,13 @@ class ManagerAgent:
                             job.id,
                             status="MANUAL_REVIEW",
                             match_score=draft.match_score,
+                            tailor_score=draft.match_score,
                             pitch=f"Subject: {draft.email_subject}\n\n{draft.email_body}",
                             qa_notes=notes,
                             error=notes,
                         )
                         processed_rows.append(
-                            {"id": job.id, "tier": job.priority_tier, "family": job.role_family, "company": job.company, "role": job.role, "url": job.url, "hr_email": effective_hr_email, "score": draft.match_score, "status": "MANUAL_REVIEW", "qa_notes": notes}
+                            {"id": job.id, "tier": job.priority_tier, "family": job.role_family, "company": job.company, "role": job.role, "url": job.url, "hr_email": effective_hr_email, "tailor_score": draft.match_score, "discovery_score": job.discovery_score, "status": "MANUAL_REVIEW", "qa_notes": notes}
                         )
                         continue
                     qa_rejected += 1
@@ -243,10 +286,11 @@ class ManagerAgent:
                         job.id,
                         status="QA_REJECTED",
                         match_score=draft.match_score,
+                        tailor_score=draft.match_score,
                         qa_notes=notes,
                     )
                     processed_rows.append(
-                        {"id": job.id, "tier": job.priority_tier, "family": job.role_family, "company": job.company, "role": job.role, "url": job.url, "hr_email": effective_hr_email, "score": draft.match_score, "status": "QA_REJECTED", "qa_notes": notes}
+                        {"id": job.id, "tier": job.priority_tier, "family": job.role_family, "company": job.company, "role": job.role, "url": job.url, "hr_email": effective_hr_email, "tailor_score": draft.match_score, "discovery_score": job.discovery_score, "status": "QA_REJECTED", "qa_notes": notes}
                     )
                     continue
 
@@ -271,6 +315,7 @@ class ManagerAgent:
                     job.id,
                     status="QA_APPROVED",
                     match_score=draft.match_score,
+                    tailor_score=draft.match_score,
                     qa_notes="QA passed",
                     cover_letter_text=cover_letter_txt,
                     cover_letter_pdf_path=str(cover_pdf),
@@ -304,7 +349,7 @@ class ManagerAgent:
                     errors += 1
 
                 processed_rows.append(
-                    {"id": job.id, "tier": job.priority_tier, "family": job.role_family, "company": job.company, "role": job.role, "url": job.url, "hr_email": effective_hr_email, "score": draft.match_score, "status": final_status}
+                    {"id": job.id, "tier": job.priority_tier, "family": job.role_family, "company": job.company, "role": job.role, "url": job.url, "hr_email": effective_hr_email, "tailor_score": draft.match_score, "discovery_score": job.discovery_score, "status": final_status}
                 )
             except Exception as exc:
                 msg = str(exc)

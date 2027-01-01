@@ -1,13 +1,40 @@
 from __future__ import annotations
 
 import logging
+import os
+import time
 from dataclasses import dataclass
+from datetime import datetime
 
 from company_registry import auto_enrich_companies_without_ats
 from config import Settings
-from db import get_pending_jobs
-from discover import ingest_vacancies, run_discovery, run_verified_discovery
-from discovery_providers import ProviderRegistry, build_expansion_providers
+from db import IST, explain_discovery_run, get_pending_jobs, record_discovery_run
+from discover import (
+    discover_simplyhired_vacancies,
+    ingest_vacancies,
+    record_provider_telemetry,
+    run_local_company_discovery,
+    run_verified_discovery,
+)
+from discovery_providers import EXPANSION_PROVIDERS, ProviderStats, build_expansion_providers
+
+PHASE2B_SIMPLYHIRED_QUERIES: tuple[tuple[str, str], ...] = (
+    ("Flutter Developer", "Ahmedabad"),
+    ("Flutter Developer", "Gandhinagar"),
+    ("Flutter Developer", "GIFT City"),
+    ("Junior Flutter Developer", "Ahmedabad"),
+    ("Flutter Intern", "Ahmedabad"),
+    ("Flutter Fresher", "Ahmedabad"),
+    ("Junior Flutter Developer", "Gandhinagar"),
+    ("Flutter Developer", "Remote"),
+)
+
+PHASE2B_NAUKRI_QUERIES: tuple[tuple[str, str], ...] = (
+    ("flutter developer", "ahmedabad"),
+    ("flutter fresher", "ahmedabad"),
+    ("flutter developer", "gandhinagar"),
+    ("flutter developer", "remote"),
+)
 
 logger = logging.getLogger(__name__)
 
@@ -28,6 +55,12 @@ class JobCandidate:
     experience_req: str = "UNKNOWN"
     application_url: str = ""
     retry_count: int = 0
+    job_location: str = ""
+    india_remote_eligible: str = "UNKNOWN"
+    ats_provider: str = ""
+    ats_job_id: str = ""
+    discovery_score: int | None = None
+    tailor_score: int | None = None
 
 
 class ScoutAgent:
@@ -45,8 +78,17 @@ class ScoutAgent:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
 
-    def discover(self, max_new: int = 150) -> int:
-        logger.info("ScoutAgent starting discovery in order: %s", " -> ".join(self.PROVIDER_ORDER))
+    def discover(
+        self,
+        max_new: int = 80,
+        *,
+        simplyhired_max_pages: int = 1,
+        simplyhired_max_queries: int | None = 8,
+        simplyhired_delay_seconds: float = 0.3,
+        include_local_companies: bool | None = None,
+    ) -> int:
+        run_id = datetime.now(IST).strftime("%Y%m%dT%H%M%S")
+        logger.info("ScoutAgent starting discovery (run_id=%s) in order: %s", run_id, " -> ".join(self.PROVIDER_ORDER))
         try:
             enrich_summary = auto_enrich_companies_without_ats(self.settings.db_path)
             logger.info(
@@ -60,7 +102,7 @@ class ScoutAgent:
         # Stage 1 & 2: ATS APIs -> Official Career Pages
         verified_inserted = 0
         try:
-            res = run_verified_discovery(self.settings, exclude_irrelevant=True)
+            res = run_verified_discovery(self.settings, exclude_irrelevant=True, run_id=run_id)
             verified_inserted = int(res.get("summary", {}).get("inserted", 0))
             for prov in res.get("providers", []):
                 logger.info(
@@ -81,40 +123,86 @@ class ScoutAgent:
             logger.warning("Verified discovery (ATS APIs / Career Pages) failed: %s", exc)
             verified_inserted = 0
 
-        # Stage 3: SimplyHired
-        lead_inserted = run_discovery(self.settings, max_new=max_new, include_maps_and_excel=False)
+        # Stage 3: Bounded SimplyHired
+        sh_res = discover_simplyhired_vacancies(
+            self.settings,
+            queries=list(PHASE2B_SIMPLYHIRED_QUERIES),
+            max_details=min(max_new, 80),
+            max_pages=simplyhired_max_pages,
+            max_queries=simplyhired_max_queries,
+            delay_seconds=simplyhired_delay_seconds,
+            exclude_irrelevant=True,
+            run_id=run_id,
+        )
+        lead_inserted = int(sh_res.get("summary", {}).get("inserted", 0))
         logger.info("ScoutAgent [provider=simplyhired_in/leads] inserted=%d", lead_inserted)
 
-        # Stage 4: Expansion providers (Google Jobs, Naukri, LinkedIn Jobs) when configured
+        # Stage 4: Bounded Expansion providers (Google Jobs, Naukri, LinkedIn Jobs, Remotive, RemoteOK)
         expansion_inserted = 0
-        try:
-            exp_queries = [
-                (role, loc)
-                for role in (self.settings.target_roles or ["Flutter Developer"])[:2]
-                for loc in (self.settings.target_locations or ["Ahmedabad", "India"])[:2]
-            ]
-            expansion_providers = build_expansion_providers(queries=exp_queries)
-            if expansion_providers:
-                exp_vacs, exp_stats = ProviderRegistry(expansion_providers).run_all()
-                for st in exp_stats:
-                    logger.info(
-                        "ScoutAgent [provider=%s] scanned=%d retrieved=%d errors=%d",
-                        st.provider,
-                        st.companies_scanned,
-                        st.listings_retrieved,
-                        len(st.errors),
-                    )
-                    if st.errors:
-                        logger.warning("Expansion provider %s error(s): %s", st.provider, st.errors[:3])
-                if exp_vacs:
-                    exp_summary = ingest_vacancies(self.settings.db_path, exp_vacs, exclude_irrelevant=True)
-                    expansion_inserted = int(exp_summary.get("inserted", 0))
-                    logger.info("ScoutAgent [stage=expansion] inserted=%d", expansion_inserted)
-            else:
-                logger.info("ScoutAgent [stage=expansion] skipped (no expansion providers configured)")
-        except Exception as exc:
-            logger.warning("Expansion discovery failed: %s", exc)
+        expansion_providers = build_expansion_providers(
+            queries=list(PHASE2B_NAUKRI_QUERIES),
+            naukri_rate_limit_sec=5.0,
+        )
+        enabled_exp_names = {p.name for p in expansion_providers}
+        for pname in EXPANSION_PROVIDERS:
+            if pname not in enabled_exp_names:
+                record_discovery_run(
+                    self.settings.db_path,
+                    provider=pname,
+                    run_id=run_id,
+                    source=pname,
+                    outcome="DISABLED",
+                    error_category="NOT_CONFIGURED",
+                )
+        for prov in expansion_providers:
+            pt0 = time.monotonic()
+            try:
+                p_vacs, p_stats = prov.discover()
+            except Exception as exc:
+                logger.warning("Expansion provider %s failed (isolated): %s", prov.name, exc)
+                p_vacs = []
+                p_stats = ProviderStats(
+                    provider=prov.name,
+                    errors=[str(exc)],
+                    outcome="FAILED",
+                    error_category=type(exc).__name__,
+                    retryable=True,
+                )
+            p_summary = ingest_vacancies(self.settings.db_path, p_vacs, exclude_irrelevant=True) if p_vacs else {"inserted": 0}
+            p_inserted = int(p_summary.get("inserted", 0))
+            expansion_inserted += p_inserted
+            record_provider_telemetry(
+                self.settings.db_path,
+                run_id=run_id,
+                stats=p_stats,
+                summary=p_summary,
+                duration_sec=time.monotonic() - pt0,
+            )
+            logger.info(
+                "ScoutAgent [provider=%s] outcome=%s scanned=%d retrieved=%d inserted=%d errors=%d",
+                prov.name,
+                p_stats.outcome or "OK",
+                p_stats.companies_scanned,
+                p_stats.listings_retrieved,
+                p_inserted,
+                len(p_stats.errors),
+            )
 
+        # Stage 5: Optional bounded local-company discovery (company leads only)
+        local_enabled = (
+            include_local_companies
+            if include_local_companies is not None
+            else os.getenv("ENABLE_LOCAL_COMPANY_DISCOVERY", "").strip().lower() in ("1", "true", "yes")
+        )
+        if local_enabled:
+            try:
+                local_res = run_local_company_discovery(self.settings.db_path, run_id=run_id)
+                logger.info("ScoutAgent [provider=google_maps_companies] %s", local_res)
+            except Exception as exc:
+                logger.warning("Local company discovery failed: %s", exc)
+
+        explanation = explain_discovery_run(self.settings.db_path, run_id=run_id)
+        logger.info("Discovery run_id=%s summary: %s", run_id, explanation.get("totals"))
         return verified_inserted + lead_inserted + expansion_inserted
 
     def fetch_pending(self, limit: int = 100) -> list[JobCandidate]:
@@ -135,6 +223,12 @@ class ScoutAgent:
                 experience_req=str(r.get("experience_req") or "UNKNOWN"),
                 application_url=str(r.get("application_url") or ""),
                 retry_count=int(r.get("retry_count") or 0),
+                job_location=str(r.get("job_location") or ""),
+                india_remote_eligible=str(r.get("india_remote_eligible") or "UNKNOWN"),
+                ats_provider=str(r.get("ats_provider") or ""),
+                ats_job_id=str(r.get("ats_job_id") or ""),
+                discovery_score=r.get("discovery_score"),
+                tailor_score=r.get("tailor_score"),
             )
             for r in rows
         ]

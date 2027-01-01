@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass
+from difflib import SequenceMatcher
 from typing import Iterable
 
 import openpyxl
@@ -13,6 +14,7 @@ from pydantic import BaseModel, Field
 from config import Settings
 from db import get_conn, is_domain_in_cooldown, update_job
 from discover import is_non_application_url
+from job_verifier import normalize_company_name, normalize_job_title, normalize_url
 from email_verifier import (
     CLASS_BOUNCED,
     CLASS_INVALID,
@@ -86,40 +88,101 @@ class QAAgent:
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
-        self._applied_companies_xlsx = self._load_applied_from_xlsx()
+        self._applied_records_xlsx = self._load_applied_from_xlsx()
+        self._applied_companies_xlsx = {c for c, _r in self._applied_records_xlsx}
 
-    def _load_applied_from_xlsx(self) -> set[str]:
-        applied: set[str] = set()
+    def _load_applied_from_xlsx(self) -> list[tuple[str, str]]:
+        applied: list[tuple[str, str]] = []
         path = self.settings.tracker_xlsx_path
         if not path.exists():
             return applied
         wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
         ws = wb[wb.sheetnames[0]]
+        comp_idx, role_idx = 1, 2
         for i, row in enumerate(ws.iter_rows(values_only=True)):
             if i == 0:
+                headers = [str(c).strip().lower() if c is not None else "" for c in row]
+                for idx, h in enumerate(headers):
+                    if h in ("company", "organization", "employer"):
+                        comp_idx = idx
+                    elif h in ("role", "role focus", "position", "title"):
+                        role_idx = idx
                 continue
-            company = str(row[1]).strip().lower() if len(row) > 1 and row[1] else ""
-            if company:
-                applied.add(company)
+            company = str(row[comp_idx]).strip() if len(row) > comp_idx and row[comp_idx] else ""
+            role = str(row[role_idx]).strip() if len(row) > role_idx and row[role_idx] else ""
+            norm_comp = normalize_company_name(company)
+            if norm_comp:
+                applied.append((norm_comp, normalize_job_title(role)))
         wb.close()
         return applied
 
-    def _is_duplicate_applied(self, url: str, company: str) -> bool:
-        if company and company.strip().lower() in self._applied_companies_xlsx:
-            return True
-        if not self.settings.db_path.exists():
-            return False
-        with get_conn(self.settings.db_path) as conn:
-            row = conn.execute(
-                """
-                SELECT 1 FROM jobs
-                WHERE status IN ('APPLIED_FORM', 'APPLIED_EMAIL')
-                  AND (url = ? OR (company != '' AND LOWER(company) = LOWER(?)))
-                LIMIT 1
-                """,
-                (url.strip(), company.strip()),
-            ).fetchone()
-            return row is not None
+    def _check_duplicate_applied(
+        self,
+        *,
+        url: str,
+        company: str,
+        role: str = "",
+        job_location: str = "",
+        ats_provider: str = "",
+        ats_job_id: str = "",
+    ) -> tuple[str, str]:
+        """Return (kind, reason): 'NONE' | 'EXACT_DUPLICATE' | 'DIFFERENT_ROLE_SAME_COMPANY'."""
+        norm_comp = normalize_company_name(company)
+        norm_role = normalize_job_title(role)
+        norm_loc = normalize_job_title(job_location)
+        norm_url = normalize_url(url)
+
+        if self.settings.db_path.exists():
+            with get_conn(self.settings.db_path) as conn:
+                rows = conn.execute(
+                    """
+                    SELECT id, url, company, role, job_location, ats_provider, ats_job_id
+                    FROM jobs
+                    WHERE status IN ('APPLIED_FORM', 'APPLIED_EMAIL')
+                    """
+                ).fetchall()
+            same_company_rows = []
+            for r in rows:
+                r_url = normalize_url(str(r["url"] or ""))
+                if norm_url and r_url and norm_url == r_url:
+                    return "EXACT_DUPLICATE", f"Duplicate application: {company or url} already marked applied (matching URL)."
+                if ats_provider and ats_job_id and str(r["ats_provider"] or "").lower() == ats_provider.lower() and str(r["ats_job_id"] or "") == ats_job_id:
+                    return "EXACT_DUPLICATE", f"Duplicate application: {company or url} already marked applied (matching ATS ID)."
+                r_comp = normalize_company_name(str(r["company"] or ""))
+                if norm_comp and r_comp == norm_comp:
+                    same_company_rows.append(r)
+
+            if same_company_rows:
+                for r in same_company_rows:
+                    r_role = normalize_job_title(str(r["role"] or ""))
+                    r_loc = normalize_job_title(str(r["job_location"] or ""))
+                    same_loc = (not norm_loc) or (not r_loc) or (norm_loc == r_loc)
+                    if not norm_role or not r_role:
+                        if same_loc:
+                            return "EXACT_DUPLICATE", f"Duplicate application: {company or url} already marked applied."
+                    elif (norm_role == r_role or SequenceMatcher(None, norm_role, r_role).ratio() >= 0.92) and same_loc:
+                        return "EXACT_DUPLICATE", f"Duplicate application: {company or url} ({role}) already marked applied."
+                prev_roles = ", ".join(str(r["role"] or "unknown role") for r in same_company_rows[:2])
+                return (
+                    "DIFFERENT_ROLE_SAME_COMPANY",
+                    f"Different role/requisition at previously applied company {company} (previous: {prev_roles}); routed to MANUAL_REVIEW.",
+                )
+
+        if norm_comp:
+            xlsx_matches = [r for c, r in self._applied_records_xlsx if c == norm_comp]
+            if xlsx_matches:
+                for xr in xlsx_matches:
+                    if not norm_role or not xr or norm_role == xr or SequenceMatcher(None, norm_role, xr).ratio() >= 0.92:
+                        return "EXACT_DUPLICATE", f"Duplicate application: {company or url} already marked applied in tracker."
+                return (
+                    "DIFFERENT_ROLE_SAME_COMPANY",
+                    f"Different role/requisition at previously applied company {company} (tracker: {xlsx_matches[0]}); routed to MANUAL_REVIEW.",
+                )
+        return "NONE", ""
+
+    def _is_duplicate_applied(self, url: str, company: str, role: str = "") -> bool:
+        kind, _ = self._check_duplicate_applied(url=url, company=company, role=role)
+        return kind != "NONE"
 
     def _check_placeholders(self, texts: Iterable[str]) -> list[str]:
         errors: list[str] = []
@@ -223,6 +286,10 @@ EMAIL BODY:
         draft: TailoredApplication,
         resume_text: str,
         run_llm_audit: bool = True,
+        role: str = "",
+        job_location: str = "",
+        ats_provider: str = "",
+        ats_job_id: str = "",
     ) -> QAResult:
         errors: list[str] = []
         route_manual_review = False
@@ -238,11 +305,23 @@ EMAIL BODY:
         comp_low = (company or "").lower()
         if any(ex in comp_low for ex in EXCLUDED_COMPANIES):
             errors.append(f"Excluded company by user preference: {company}")
-        if self._is_duplicate_applied(url, company):
-            errors.append(f"Duplicate application: {company or url} already marked applied.")
+        dup_kind, dup_reason = self._check_duplicate_applied(
+            url=url,
+            company=company,
+            role=role,
+            job_location=job_location,
+            ats_provider=ats_provider,
+            ats_job_id=ats_job_id,
+        )
+        if dup_kind == "EXACT_DUPLICATE":
+            errors.append(dup_reason)
+        elif dup_kind == "DIFFERENT_ROLE_SAME_COMPANY":
+            errors.append(dup_reason)
+            route_manual_review = True
         if hr_email and is_domain_in_cooldown(self.settings.db_path, hr_email=hr_email, company=company, days=30):
             errors.append(f"30-day domain/company send cooldown active for {hr_email or company}")
-            route_manual_review = True
+            if dup_kind != "EXACT_DUPLICATE":
+                route_manual_review = True
 
         # 3. HR email & URL validation
         email_errs, email_manual, email_score = self._check_hr_email(hr_email, url=url)

@@ -513,10 +513,59 @@ def seed_registry_from_existing_jobs(db_path: Path) -> dict[str, int]:
     return stats
 
 
+SUPPORTED_ATS_PROVIDERS = frozenset({"greenhouse", "lever", "ashby", "smartrecruiters", "keka"})
+UNSUPPORTED_MANUAL_ATS = frozenset({"workday", "oracle", "zoho_recruit", "zohorecruit", "freshteam"})
+
+
+def validate_ats_board_for_company(
+    ats_provider: str,
+    ats_slug: str,
+    *,
+    company_name: str = "",
+    company_domain: str = "",
+) -> tuple[bool, str]:
+    """Confirm ATS provider is supported and slug plausibly belongs to the company (never guess slugs)."""
+    prov = (ats_provider or "").strip().lower()
+    slug = (ats_slug or "").strip().lower()
+    if prov in UNSUPPORTED_MANUAL_ATS:
+        return False, f"Unsupported ATS ({prov}); manual application only"
+    if prov not in SUPPORTED_ATS_PROVIDERS or not slug:
+        return False, f"Unsupported or incomplete ATS mapping ({prov}:{slug})"
+
+    slug_norm = re.sub(r"[^a-z0-9]+", "", slug)
+    if len(slug_norm) < 2:
+        return False, f"ATS slug too short: {slug}"
+
+    if not company_name and not company_domain:
+        return True, "Explicitly linked from official career page"
+
+    tokens: set[str] = set()
+    if company_name:
+        norm_c = normalize_company_name(company_name)
+        tokens.update(t for t in norm_c.split() if len(t) >= 3)
+        joined_c = re.sub(r"[^a-z0-9]+", "", norm_c)
+        if len(joined_c) >= 3:
+            tokens.add(joined_c)
+    if company_domain:
+        dom_root = company_domain.lower().removeprefix("www.").split(".")[0]
+        dom_clean = re.sub(r"[^a-z0-9]+", "", dom_root)
+        if len(dom_clean) >= 3:
+            tokens.add(dom_clean)
+
+    if not tokens:
+        return True, "Explicitly linked from official career page"
+
+    if any(tok in slug_norm or slug_norm in tok for tok in tokens):
+        return True, f"Validated {prov} board ({slug}) matches company identity"
+    return False, f"ATS slug '{slug}' does not plausibly match company '{company_name or company_domain}'"
+
+
 def probe_company_official_site(
     official_url: str,
     *,
     career_url: str = "",
+    company_name: str = "",
+    company_domain: str = "",
     client: httpx.Client | None = None,
     timeout: float = 8.0,
 ) -> dict[str, Any]:
@@ -544,8 +593,9 @@ def probe_company_official_site(
     found_slug = ""
     has_jsonld = False
     last_error = ""
+    last_status_code = 0
     reachable = False
-    domain = extract_domain(official_url)
+    domain = company_domain or extract_domain(official_url)
 
     owns_client = client is None
     http = client or httpx.Client(headers={"User-Agent": USER_AGENT}, timeout=timeout, follow_redirects=True)
@@ -557,6 +607,7 @@ def probe_company_official_site(
                 last_error = str(exc)
                 continue
             if resp.status_code >= 400 or "text/html" not in resp.headers.get("content-type", ""):
+                last_status_code = resp.status_code
                 last_error = f"HTTP {resp.status_code} on {target}"
                 continue
             reachable = True
@@ -603,18 +654,44 @@ def probe_company_official_site(
             http.close()
 
     if found_ats and found_slug:
-        return {
-            "ok": True,
-            "verified": True,
-            "verification_status": "VERIFIED",
-            "confidence": 90,
-            "reason": f"Official career page links to {found_ats} board ({found_slug})",
-            "career_url": found_career,
-            "ats_provider": found_ats,
-            "ats_slug": found_slug,
-            "has_jsonld_jobposting": has_jsonld,
-            "error": "",
-        }
+        ok_ats, ats_reason = validate_ats_board_for_company(
+            found_ats,
+            found_slug,
+            company_name=company_name,
+            company_domain=domain,
+        )
+        if ok_ats:
+            return {
+                "ok": True,
+                "verified": True,
+                "verification_status": "VERIFIED",
+                "confidence": 90,
+                "reason": f"Official career page links to {found_ats} board ({found_slug}); {ats_reason}",
+                "career_url": found_career,
+                "ats_provider": found_ats,
+                "ats_slug": found_slug,
+                "has_jsonld_jobposting": has_jsonld,
+                "error": "",
+                "status_code": 200,
+                "retryable": False,
+            }
+        if found_ats.lower() in UNSUPPORTED_MANUAL_ATS:
+            return {
+                "ok": True,
+                "verified": False,
+                "verification_status": "NEEDS_REVIEW",
+                "confidence": 45,
+                "reason": ats_reason,
+                "career_url": found_career,
+                "ats_provider": found_ats.lower(),
+                "ats_slug": found_slug,
+                "has_jsonld_jobposting": has_jsonld,
+                "error": "",
+                "status_code": 200,
+                "retryable": False,
+            }
+        # Rejected mismatched/unrelated ATS slug -> do not save ATS mapping
+        found_ats, found_slug = "", ""
     if has_jsonld and found_career:
         return {
             "ok": True,
@@ -627,6 +704,8 @@ def probe_company_official_site(
             "ats_slug": "",
             "has_jsonld_jobposting": True,
             "error": "",
+            "status_code": 200,
+            "retryable": False,
         }
     if found_career:
         return {
@@ -640,6 +719,8 @@ def probe_company_official_site(
             "ats_slug": found_slug,
             "has_jsonld_jobposting": False,
             "error": "",
+            "status_code": 200,
+            "retryable": False,
         }
     if reachable:
         return {
@@ -653,18 +734,22 @@ def probe_company_official_site(
             "ats_slug": "",
             "has_jsonld_jobposting": False,
             "error": "",
+            "status_code": 200,
+            "retryable": False,
         }
     return {
         "ok": False,
         "verified": False,
         "verification_status": "UNVERIFIED",
         "confidence": 0,
-        "reason": f"Official site unreachable: {last_error[:120]}",
+        "reason": f"Official site unreachable (retryable): {last_error[:120]}",
         "career_url": "",
         "ats_provider": "",
         "ats_slug": "",
         "has_jsonld_jobposting": False,
         "error": last_error[:200],
+        "status_code": last_status_code,
+        "retryable": True,
     }
 
 
@@ -676,55 +761,92 @@ def enrich_registry_batch(
     retry_after_hours: int = 24,
     include_verified: bool = False,
     workers: int = 1,
+    timeout: float = 6.0,
+    delay_seconds: float = 0.0,
+    min_recheck_hours: int = 0,
+    force: bool = False,
+    stop_on_block_threshold: int = 3,
     client: httpx.Client | None = None,
 ) -> dict[str, Any]:
-    """Incrementally enrich a paginated batch of companies in the registry (resume-safe)."""
+    """Incrementally enrich a paginated, rate-limited batch of companies in the registry (resume-safe)."""
+    import time
+
     companies = get_companies_for_enrichment(
         db_path,
         limit=limit,
         offset=offset,
         include_verified=include_verified,
+        min_recheck_hours=min_recheck_hours,
+        force=force,
     )
     stats: dict[str, Any] = {
         "attempted": 0,
         "verified": 0,
         "needs_review": 0,
         "failed": 0,
+        "reachable_official_sites": 0,
+        "plausible_career_pages": 0,
+        "validated_ats_boards": 0,
+        "unsupported_ats": 0,
+        "blocked_count": 0,
+        "stopped_early": False,
+        "stopped_reason": "",
         "ats_detected": {},
     }
     now_ist = datetime.now(IST)
-    next_retry = (now_ist + timedelta(hours=max(1, retry_after_hours))).strftime("%Y-%m-%dT%H:%M:%S%z")
 
     def _run_one(c: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+        if delay_seconds > 0:
+            time.sleep(delay_seconds)
         res = probe_company_official_site(
             str(c.get("official_url") or ""),
             career_url=str(c.get("career_url") or ""),
+            company_name=str(c.get("name") or ""),
+            company_domain=str(c.get("company_domain") or ""),
             client=client,
-            timeout=6.0,
+            timeout=timeout,
         )
         return c, res
 
     results: list[tuple[dict[str, Any], dict[str, Any]]] = []
-    if workers > 1 and client is None and len(companies) > 1:
+    if workers > 1 and client is None and len(companies) > 1 and delay_seconds == 0:
         with ThreadPoolExecutor(max_workers=min(workers, len(companies))) as pool:
             futs = [pool.submit(_run_one, c) for c in companies]
             for fut in as_completed(futs):
                 results.append(fut.result())
     else:
         for c in companies:
-            results.append(_run_one(c))
+            c_row, res = _run_one(c)
+            results.append((c_row, res))
+            if int(res.get("status_code") or 0) in (403, 429):
+                stats["blocked_count"] += 1
+                if stop_on_block_threshold > 0 and stats["blocked_count"] >= stop_on_block_threshold:
+                    stats["stopped_early"] = True
+                    stats["stopped_reason"] = f"Stopped early after {stats['blocked_count']} 403/429 responses"
+                    break
 
     for c, res in results:
         stats["attempted"] += 1
         prev_retries = int(c.get("retry_count") or 0)
+        if res["ok"]:
+            stats["reachable_official_sites"] += 1
+        if res["career_url"]:
+            stats["plausible_career_pages"] += 1
         if res["verified"]:
             stats["verified"] += 1
+            if res["ats_provider"] in SUPPORTED_ATS_PROVIDERS:
+                stats["validated_ats_boards"] += 1
         elif res["ok"]:
             stats["needs_review"] += 1
+            if res["ats_provider"] in UNSUPPORTED_MANUAL_ATS:
+                stats["unsupported_ats"] += 1
         else:
             stats["failed"] += 1
         if res["ats_provider"]:
             stats["ats_detected"][res["ats_provider"]] = stats["ats_detected"].get(res["ats_provider"], 0) + 1
+
+        backoff_hours = min(168, max(1, int(retry_after_hours)) * (2 ** min(prev_retries, 4)))
+        next_retry = "" if res["verified"] else (now_ist + timedelta(hours=backoff_hours)).strftime("%Y-%m-%dT%H:%M:%S%z")
 
         upsert_company(
             db_path,
@@ -738,7 +860,7 @@ def enrich_registry_batch(
             last_success_at=now_ist.strftime("%Y-%m-%dT%H:%M:%S%z") if res["ok"] else "",
             last_error=res["error"],
             retry_count=0 if res["ok"] else prev_retries + 1,
-            next_retry_at="" if res["verified"] else next_retry,
+            next_retry_at=next_retry,
             confidence=int(res.get("confidence", 0)),
             source_evidence=f"live_probe:{res['verification_status']}",
         )

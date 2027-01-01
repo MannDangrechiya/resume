@@ -6,6 +6,7 @@ import time
 
 from config import Settings
 from db import (
+    _ist_now,
     compute_application_hash,
     create_approval_request,
     get_conn,
@@ -13,6 +14,7 @@ from db import (
     is_job_approved,
     is_low_value_listing,
     mark_approval_executed,
+    record_application_event,
     update_job,
 )
 from email_verifier import CLASS_VERIFIED_RECRUITING, verify_email
@@ -70,6 +72,7 @@ class ExecutorAgent:
         kwargs: dict[str, object] = {
             "status": "AWAITING_APPROVAL",
             "match_score": draft.match_score,
+            "tailor_score": draft.match_score,
             "pitch": (f"Subject: {draft.email_subject}\n\n{draft.email_body}" if channel == "EMAIL" else draft.application_message),
             "qa_notes": f"Queued for explicit approval (request #{req_id})",
         }
@@ -128,6 +131,7 @@ class ExecutorAgent:
                     job_id,
                     status="MANUAL_REVIEW",
                     match_score=draft.match_score,
+                    tailor_score=draft.match_score,
                     pitch=f"Subject: {draft.email_subject}\n\n{draft.email_body}",
                     error=reason,
                     **verification.to_db_kwargs(),
@@ -140,6 +144,7 @@ class ExecutorAgent:
                     job_id,
                     status="MANUAL_REVIEW",
                     match_score=draft.match_score,
+                    tailor_score=draft.match_score,
                     pitch=f"Subject: {draft.email_subject}\n\n{draft.email_body}",
                     error=reason,
                     **verification.to_db_kwargs(),
@@ -169,13 +174,25 @@ class ExecutorAgent:
             )
             if not dry_run:
                 mark_approval_executed(self.settings.db_path, job_id)
+                applied_ts = _ist_now()
                 update_job(
                     self.settings.db_path,
                     job_id,
                     status="APPLIED_EMAIL",
                     match_score=draft.match_score,
+                    tailor_score=draft.match_score,
                     pitch=draft.email_body,
                     **verification.to_db_kwargs(),
+                )
+                record_application_event(
+                    self.settings.db_path,
+                    job_id=job_id,
+                    event_type="SYSTEM_EMAIL_SEND_CONFIRMED",
+                    channel="EMAIL",
+                    target=verification.email,
+                    content_hash=current_hash,
+                    applied_at=applied_ts,
+                    evidence="smtp_ssl_accepted",
                 )
             return "APPLIED_EMAIL"
 
@@ -218,6 +235,7 @@ class ExecutorAgent:
                         job_id,
                         status="MANUAL_REVIEW",
                         match_score=draft.match_score,
+                        tailor_score=draft.match_score,
                         hr_email=fb_check.email,
                         pitch=f"Subject: {draft.email_subject}\n\n{draft.email_body}",
                         error=reason,
@@ -231,6 +249,7 @@ class ExecutorAgent:
                         job_id,
                         status="MANUAL_REVIEW",
                         match_score=draft.match_score,
+                        tailor_score=draft.match_score,
                         hr_email=fb_check.email,
                         pitch=f"Subject: {draft.email_subject}\n\n{draft.email_body}",
                         error=reason,
@@ -273,15 +292,27 @@ class ExecutorAgent:
                     )
                     if not dry_run:
                         mark_approval_executed(self.settings.db_path, job_id)
+                        fb_applied_ts = _ist_now()
                         update_job(
                             self.settings.db_path,
                             job_id,
                             status="APPLIED_EMAIL",
                             match_score=draft.match_score,
+                            tailor_score=draft.match_score,
                             hr_email=fb_check.email,
                             pitch=draft.email_body,
                             error=res.error,
                             **fb_check.to_db_kwargs(),
+                        )
+                        record_application_event(
+                            self.settings.db_path,
+                            job_id=job_id,
+                            event_type="SYSTEM_EMAIL_SEND_CONFIRMED",
+                            channel="EMAIL",
+                            target=fb_check.email,
+                            content_hash=fb_hash,
+                            applied_at=fb_applied_ts,
+                            evidence="smtp_ssl_accepted",
                         )
                     return "APPLIED_EMAIL"
                 update_job(
@@ -289,6 +320,7 @@ class ExecutorAgent:
                     job_id,
                     status="MANUAL_REVIEW",
                     match_score=draft.match_score,
+                    tailor_score=draft.match_score,
                     hr_email=fb_check.email,
                     pitch=f"Subject: {draft.email_subject}\n\n{draft.email_body}",
                     error=res.error,
@@ -313,12 +345,23 @@ class ExecutorAgent:
 
             if not dry_run and final_form_status == "APPLIED_FORM":
                 mark_approval_executed(self.settings.db_path, job_id)
+                record_application_event(
+                    self.settings.db_path,
+                    job_id=job_id,
+                    event_type="SYSTEM_FORM_SUBMISSION_CONFIRMED",
+                    channel="FORM",
+                    target=url,
+                    content_hash=form_hash,
+                    applied_at=_ist_now(),
+                    evidence="playwright_confirmation_matched",
+                )
             if not (dry_run and final_form_status == "APPLIED_FORM"):
                 update_job(
                     self.settings.db_path,
                     job_id,
                     status=final_form_status,
                     match_score=draft.match_score,
+                    tailor_score=draft.match_score,
                     pitch=draft.application_message,
                     error=res.error,
                 )

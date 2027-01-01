@@ -133,6 +133,8 @@ class LinkedInJobsProvider(BaseDiscoveryProvider):
         token = self._resolve_token()
         if not token:
             logger.info("LinkedInJobsProvider skipped: LINKEDIN_ACCESS_TOKEN not configured.")
+            stats.outcome = "DISABLED"
+            stats.error_category = "MISSING_CREDENTIALS"
             return [], stats
 
         auth_headers = {

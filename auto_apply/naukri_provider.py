@@ -215,6 +215,35 @@ class NaukriProvider(BaseDiscoveryProvider):
             path = f"{path}-{page}"
         return f"https://www.naukri.com/{path}"
 
+    def _fetch_html_playwright(self, url: str) -> str:
+        """Render JS-heavy Naukri search page via headless Chromium when static HTML has no cards."""
+        try:
+            from playwright.sync_api import sync_playwright
+        except Exception as exc:
+            logger.debug("Playwright unavailable for NaukriProvider: %s", exc)
+            return ""
+        try:
+            with sync_playwright() as p:
+                browser = p.chromium.launch(headless=True)
+                try:
+                    page = browser.new_page(
+                        user_agent=(
+                            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+                        )
+                    )
+                    page.goto(url, wait_until="domcontentloaded", timeout=int(self.timeout * 1000))
+                    try:
+                        page.wait_for_selector("article.jobTuple, div.srp-jobtuple-wrapper, a.title", timeout=6000)
+                    except Exception:
+                        pass
+                    return page.content() or ""
+                finally:
+                    browser.close()
+        except Exception as exc:
+            logger.debug("NaukriProvider Playwright fallback failed on %s: %s", url, exc)
+            return ""
+
     def discover(self, client: httpx.Client | None = None) -> tuple[list[DiscoveredVacancy], ProviderStats]:
         stats = ProviderStats(provider=self.name)
         owns_client = client is None
@@ -236,24 +265,86 @@ class NaukriProvider(BaseDiscoveryProvider):
                                 url,
                             )
                             stats.errors.append(f"HTTP {resp.status_code} anti-bot/rate-limit")
+                            stats.outcome = "RATE_LIMITED" if resp.status_code == 429 else "BLOCKED"
+                            stats.error_category = f"HTTP_{resp.status_code}_ANTIBOT"
+                            stats.retryable = True
+                            stats.query_records.append(
+                                {
+                                    "query_id": f"naukri_{stats.companies_scanned}",
+                                    "role_term": role,
+                                    "location_term": loc,
+                                    "endpoint_url": url,
+                                    "pages_requested": 1,
+                                    "pages_fetched": 0,
+                                    "outcome": stats.outcome,
+                                    "error_category": stats.error_category,
+                                    "retryable": True,
+                                }
+                            )
                             return [], stats
                         if resp.status_code != 200:
                             stats.errors.append(f"{url}: HTTP {resp.status_code}")
+                            stats.error_category = stats.error_category or f"HTTP_{resp.status_code}"
+                            stats.retryable = resp.status_code in (429, 500, 502, 503, 504)
+                            stats.query_records.append(
+                                {
+                                    "query_id": f"naukri_{stats.companies_scanned}",
+                                    "role_term": role,
+                                    "location_term": loc,
+                                    "endpoint_url": url,
+                                    "pages_requested": 1,
+                                    "pages_fetched": 0,
+                                    "outcome": "FAILED",
+                                    "error_category": f"HTTP_{resp.status_code}",
+                                    "retryable": stats.retryable,
+                                }
+                            )
                             continue
                         ctype = resp.headers.get("content-type", "").lower()
                         if "application/json" in ctype or resp.text.lstrip().startswith("{"):
                             parsed = self.parse_response(resp.json(), search_location=loc)
                         else:
                             parsed = self.parse_html(resp.text, search_location=loc)
+                            if not parsed and client is None:
+                                logger.info("NaukriProvider: static HTML had 0 cards on %s; trying Playwright JS render", url)
+                                rendered_html = self._fetch_html_playwright(url)
+                                if rendered_html and not self._is_antibot_response(200, rendered_html):
+                                    parsed = self.parse_html(rendered_html, search_location=loc)
+                        stats.raw_fetched += len(parsed)
+                        stats.parsed_count += len(parsed)
                         for vac in parsed:
                             if vac.listing_url not in seen_urls:
                                 seen_urls.add(vac.listing_url)
                                 vacancies.append(vac)
                                 stats.listings_retrieved += 1
+                        stats.query_records.append(
+                            {
+                                "query_id": f"naukri_{stats.companies_scanned}",
+                                "role_term": role,
+                                "location_term": loc,
+                                "endpoint_url": url,
+                                "pages_requested": 1,
+                                "pages_fetched": 1,
+                                "outcome": "SUCCESS" if parsed else "EMPTY",
+                                "raw_listings": len(parsed),
+                                "parsed_listings": len(parsed),
+                            }
+                        )
                         stats.last_success_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
                     except Exception as exc:
                         stats.errors.append(f"{url}: {exc}")
+                        stats.error_category = stats.error_category or type(exc).__name__
+                        stats.retryable = True
         finally:
             if owns_client:
                 http.close()
+        if not stats.outcome:
+            if stats.errors and not vacancies:
+                stats.outcome = "FAILED"
+            elif stats.errors and vacancies:
+                stats.outcome = "PARTIAL"
+            elif vacancies:
+                stats.outcome = "SUCCESS"
+            else:
+                stats.outcome = "EMPTY"
         return vacancies, stats
